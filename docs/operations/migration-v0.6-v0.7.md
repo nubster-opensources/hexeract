@@ -275,3 +275,27 @@ Four changes harden the runtime. Each is observable, and each has a one-line mig
 - `TimeoutMiddleware` cancels the handler, then keeps polling it for a grace period (1 second by default) before dropping it, so a handler that selects on `ctx.cancellation` actually observes the timeout. It returns `HexeractError::Timeout` either way. `TimeoutMiddleware::with_grace(Duration::ZERO)` restores the previous drop timing, with cancellation fired first.
 
 The publish path also frees its pooled channel before it awaits the broker confirm, so concurrent publications now share the channel pool instead of queueing behind one confirm each.
+
+## MySQL with a password now requires TLS
+
+Moving to `sqlx` 0.9 drops the `rsa` crate from the MySQL driver. Hexeract does
+not enable `sqlx`'s `mysql-rsa` feature, because `rsa` carries
+RUSTSEC-2023-0071 (the Marvin timing attack) and no fixed release exists.
+
+Without it, the driver can no longer encrypt a password with the server's RSA
+public key, which is what `caching_sha2_password` (the MySQL 8 default) and
+`sha256_password` do on a connection without TLS. Such a connection fails with
+a `sqlx` configuration error naming the disabled RSA backend:
+
+- with `sha256_password`, on every connection;
+- with `caching_sha2_password`, whenever the server performs full
+  authentication, typically the first connection after a server restart or a
+  cache flush. A pool can therefore work for a while, then fail.
+
+Over TLS the password travels on the encrypted channel and no RSA step is
+needed, so nothing changes. `mysql_native_password` is not affected.
+
+Migration: connect to MySQL over TLS. The CLI already does unless
+`ssl-mode=disabled` is set; an application that builds its own pool sets
+`ssl-mode=required` or stronger in the connection string, or calls
+`MySqlConnectOptions::ssl_mode`.

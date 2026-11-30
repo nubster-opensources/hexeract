@@ -5,16 +5,10 @@ all-features = true
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-# RUSTSEC-2023-0071 (Marvin attack on `rsa`): pulled transitively by the
-# optional `sqlx-mysql` driver for caching_sha2_password authentication. No
-# fixed release of `rsa` exists. The crate is used client side to encrypt the
-# password once during the MySQL handshake, not as a repeatable decryption
-# oracle, and the transport is secured via TLS. Revisit when RustCrypto ships
-# a constant-time fix.
 # RUSTSEC-2026-0440 (`astral-tokio-tar` unmaintained): pulled by `testcontainers`
 # through dev-dependencies only, with no known vulnerability and no release free
 # of it yet. Remove once issue #628 is resolved.
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0440"]
+ignore = ["RUSTSEC-2026-0440"]
 
 [bans]
 multiple-versions = "warn"
