@@ -15,6 +15,7 @@ use hexeract_scheduler::ScheduleStore;
 use hexeract_scheduler_sql::Dialect;
 use hexeract_scheduler_sql::MySqlScheduleStore;
 use hexeract_scheduler_sql::schema::schema_ddl;
+use sqlx::AssertSqlSafe;
 use sqlx::MySqlPool;
 use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
@@ -35,7 +36,7 @@ async fn setup() -> (ContainerAsync<Mysql>, MySqlScheduleStore) {
     let url = format!("mysql://root@{host}:{port}/test");
     let pool = MySqlPool::connect(&url).await.expect("connect");
     let ddl = schema_ddl(Dialect::MySql, TABLE).expect("schema ddl");
-    sqlx::raw_sql(&ddl)
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
         .execute(&pool)
         .await
         .expect("schema apply");

@@ -15,6 +15,7 @@ use hexeract_outbox::OutboxWorker;
 use hexeract_outbox::OutboxWorkerConfig;
 use hexeract_outbox::TypedHandler;
 use sqlx::Acquire;
+use sqlx::AssertSqlSafe;
 use sqlx::PgPool;
 use sqlx::Postgres;
 use sqlx::Row;
@@ -108,7 +109,7 @@ struct DeadLetterSql {
 /// - [`OutboxError::Database`] if the connection or the DDL statement fails.
 pub async fn ensure_schema(pool: &PgPool, table_name: &str) -> Result<(), OutboxError> {
     let ddl = DIALECT.schema_ddl(table_name)?;
-    sqlx::raw_sql(&ddl)
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
         .execute(pool)
         .await
         .map_err(database_error)?;
@@ -209,7 +210,7 @@ impl OutboxStore for PgOutboxStore {
     ) -> Result<Vec<OutboxEnvelope>, OutboxError> {
         let limit = i64::try_from(batch_size).unwrap_or(i64::MAX);
         let max = i32::try_from(max_attempts).unwrap_or(i32::MAX);
-        let rows = sqlx::query(&self.poll_sql)
+        let rows = sqlx::query(AssertSqlSafe(self.poll_sql.clone()))
             .bind(max)
             .bind(limit)
             .fetch_all(&mut **tx)
@@ -243,7 +244,7 @@ impl OutboxStore for PgOutboxStore {
         claimed_attempt: u32,
     ) -> Result<bool, OutboxError> {
         let claimed_attempt = fence_value(claimed_attempt)?;
-        let result = sqlx::query(&self.mark_delivered_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_delivered_sql.clone()))
             .bind(event_id)
             .bind(claimed_attempt)
             .execute(&mut **tx)
@@ -264,7 +265,7 @@ impl OutboxStore for PgOutboxStore {
         // The SQL adds this many seconds to the DB clock (#230); bind as f64.
         // Capped so a Duration::MAX does not produce inf and cause Postgres to
         // reject the interval (#240).
-        let result = sqlx::query(&self.mark_failed_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_failed_sql.clone()))
             .bind(error)
             .bind(duration_to_pg_secs(retry_in))
             .bind(event_id)
@@ -294,12 +295,12 @@ impl OutboxStore for PgOutboxStore {
         // dead-lettering leaves nothing in the dead-letter table: the fence
         // is carried by the delete alone, and the copy is undone with it.
         let mut savepoint = (&mut *tx).begin().await.map_err(database_error)?;
-        sqlx::query(&dlq.insert_sql)
+        sqlx::query(AssertSqlSafe(dlq.insert_sql.clone()))
             .bind(event_id)
             .execute(&mut *savepoint)
             .await
             .map_err(database_error)?;
-        let removed = sqlx::query(&dlq.delete_sql)
+        let removed = sqlx::query(AssertSqlSafe(dlq.delete_sql.clone()))
             .bind(event_id)
             .bind(claimed_attempt)
             .execute(&mut *savepoint)
@@ -334,7 +335,7 @@ impl OutboxStore for PgOutboxStore {
         //     Capped so Duration::MAX does not produce inf (#240).
         // $2: UUID array of the candidates.
         // $3: the attempts each candidate was polled at.
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(AssertSqlSafe(sql.clone()))
             .bind(duration_to_pg_secs(lease_for))
             .bind(&event_ids)
             .bind(&attempts)
@@ -408,7 +409,7 @@ impl OutboxPublisher for PgOutboxPublisher {
         validate_event_type(E::EVENT_TYPE)?;
         let event_id = Uuid::now_v7();
         let payload = serde_json::to_value(event)?;
-        sqlx::query(&self.insert_sql)
+        sqlx::query(AssertSqlSafe(self.insert_sql.clone()))
             .bind(event_id)
             .bind(E::EVENT_TYPE)
             .bind(payload)
@@ -428,7 +429,7 @@ impl OutboxPublisher for PgOutboxPublisher {
         validate_event_type(E::EVENT_TYPE)?;
         let event_id = Uuid::now_v7();
         let payload = serde_json::to_value(event)?;
-        sqlx::query(&self.insert_sql)
+        sqlx::query(AssertSqlSafe(self.insert_sql.clone()))
             .bind(event_id)
             .bind(E::EVENT_TYPE)
             .bind(payload)
@@ -457,7 +458,7 @@ impl IdempotentOutboxEnqueue for PgOutboxPublisher {
         validate_event_type(event_type)?;
         let payload_value = serde_json::from_slice::<serde_json::Value>(payload)?;
         let mut tx = self.pool.begin().await.map_err(database_error)?;
-        let result = sqlx::query(&self.idempotent_insert_sql)
+        let result = sqlx::query(AssertSqlSafe(self.idempotent_insert_sql.clone()))
             .bind(event_id)
             .bind(event_type)
             .bind(payload_value)
@@ -655,7 +656,7 @@ impl PgOutboxWorkerBuilder {
 /// - [`OutboxError::Database`] if the connection or the DDL statement fails.
 pub async fn ensure_dead_letter_schema(pool: &PgPool, table_name: &str) -> Result<(), OutboxError> {
     let ddl = DIALECT.dead_letter_schema_ddl(table_name)?;
-    sqlx::raw_sql(&ddl)
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
         .execute(pool)
         .await
         .map_err(database_error)?;

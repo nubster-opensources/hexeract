@@ -50,6 +50,7 @@ use hexeract::scheduler_sql::PgScheduleStore;
 use hexeract::scheduler_sql::schema::schema_ddl;
 use serde::Deserialize;
 use serde::Serialize;
+use sqlx::AssertSqlSafe;
 use sqlx::PgPool;
 use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
@@ -150,7 +151,9 @@ async fn setup_postgres() -> Result<(ContainerAsync<Postgres>, PgScheduleStore),
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
     let pool = PgPool::connect(&url).await?;
     let ddl = schema_ddl(Dialect::Postgres, TABLE)?;
-    sqlx::raw_sql(&ddl).execute(&pool).await?;
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
+        .execute(&pool)
+        .await?;
     let store = PgScheduleStore::new(pool, TABLE)?;
     Ok((container, store))
 }

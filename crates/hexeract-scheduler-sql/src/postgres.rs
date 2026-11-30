@@ -17,6 +17,7 @@ use hexeract_scheduler::ScheduleSnapshot;
 use hexeract_scheduler::ScheduleStore;
 use hexeract_scheduler::ScheduledMessage;
 use hexeract_scheduler::SchedulerError;
+use sqlx::AssertSqlSafe;
 use sqlx::PgPool;
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -196,7 +197,7 @@ impl PgScheduleStore {
     /// Return [`SchedulerError::ScheduleNotFound`] when no schedule matches
     /// `schedule_id`, used to disambiguate a zero-row acknowledgement.
     async fn ensure_exists(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
-        let row = sqlx::query(&self.exists_sql)
+        let row = sqlx::query(AssertSqlSafe(self.exists_sql.clone()))
             .bind(schedule_id)
             .fetch_optional(&self.pool)
             .await
@@ -218,7 +219,7 @@ impl ScheduleStore for PgScheduleStore {
         let (trigger_kind, cron_expr) = mapping::trigger_columns(&message.trigger)?;
         let (target_kind, routing_key) = mapping::target_columns(&message.target)?;
         let payload: serde_json::Value = serde_json::from_slice(&message.payload)?;
-        sqlx::query(&self.insert_sql)
+        sqlx::query(AssertSqlSafe(self.insert_sql.clone()))
             .bind(message.schedule_id)
             .bind(&message.event_type)
             .bind(payload)
@@ -241,7 +242,7 @@ impl ScheduleStore for PgScheduleStore {
         lease: Duration,
     ) -> Result<Vec<LeasedOccurrence>, SchedulerError> {
         let limit = i64::try_from(batch_size).unwrap_or(i64::MAX);
-        let rows = sqlx::query(&self.claim_sql)
+        let rows = sqlx::query(AssertSqlSafe(self.claim_sql.clone()))
             .bind(duration_to_pg_secs(lease))
             .bind(limit)
             .fetch_all(&self.pool)
@@ -259,7 +260,7 @@ impl ScheduleStore for PgScheduleStore {
         schedule_id: Uuid,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.mark_delivered_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_delivered_sql.clone()))
             .bind(schedule_id)
             .bind(timestamp::to_offset_date_time(lease))
             .execute(&self.pool)
@@ -274,7 +275,7 @@ impl ScheduleStore for PgScheduleStore {
         next: SystemTime,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.reschedule_sql)
+        let result = sqlx::query(AssertSqlSafe(self.reschedule_sql.clone()))
             .bind(timestamp::to_offset_date_time(next))
             .bind(schedule_id)
             .bind(timestamp::to_offset_date_time(lease))
@@ -291,7 +292,7 @@ impl ScheduleStore for PgScheduleStore {
         error: &str,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.mark_failed_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_failed_sql.clone()))
             .bind(duration_to_pg_secs(retry_in))
             .bind(error)
             .bind(schedule_id)
@@ -308,7 +309,7 @@ impl ScheduleStore for PgScheduleStore {
         error: &str,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.mark_dead_lettered_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_dead_lettered_sql.clone()))
             .bind(error)
             .bind(schedule_id)
             .bind(timestamp::to_offset_date_time(lease))
@@ -319,7 +320,7 @@ impl ScheduleStore for PgScheduleStore {
     }
 
     async fn dead_letter_exhausted(&self) -> Result<u64, SchedulerError> {
-        let result = sqlx::query(&self.dead_letter_exhausted_sql)
+        let result = sqlx::query(AssertSqlSafe(self.dead_letter_exhausted_sql.clone()))
             .bind(DEAD_LETTER_EXHAUSTED_MESSAGE)
             .execute(&self.pool)
             .await
@@ -328,7 +329,7 @@ impl ScheduleStore for PgScheduleStore {
     }
 
     async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
-        let result = sqlx::query(&self.cancel_sql)
+        let result = sqlx::query(AssertSqlSafe(self.cancel_sql.clone()))
             .bind(schedule_id)
             .execute(&self.pool)
             .await
@@ -340,7 +341,7 @@ impl ScheduleStore for PgScheduleStore {
     }
 
     async fn set_paused(&self, schedule_id: Uuid, paused: bool) -> Result<(), SchedulerError> {
-        let result = sqlx::query(&self.set_paused_sql)
+        let result = sqlx::query(AssertSqlSafe(self.set_paused_sql.clone()))
             .bind(paused)
             .bind(schedule_id)
             .execute(&self.pool)
@@ -353,7 +354,7 @@ impl ScheduleStore for PgScheduleStore {
     }
 
     async fn inspect(&self, schedule_id: Uuid) -> Result<Option<ScheduleSnapshot>, SchedulerError> {
-        let row = sqlx::query(&self.inspect_sql)
+        let row = sqlx::query(AssertSqlSafe(self.inspect_sql.clone()))
             .bind(schedule_id)
             .fetch_optional(&self.pool)
             .await
@@ -367,14 +368,14 @@ impl ScheduleStore for PgScheduleStore {
         next: Option<SystemTime>,
     ) -> Result<(), SchedulerError> {
         let result = if let Some(next_time) = next {
-            sqlx::query(&self.resume_with_next_sql)
+            sqlx::query(AssertSqlSafe(self.resume_with_next_sql.clone()))
                 .bind(timestamp::to_offset_date_time(next_time))
                 .bind(schedule_id)
                 .execute(&self.pool)
                 .await
                 .map_err(database_error)?
         } else {
-            sqlx::query(&self.resume_only_sql)
+            sqlx::query(AssertSqlSafe(self.resume_only_sql.clone()))
                 .bind(schedule_id)
                 .execute(&self.pool)
                 .await
@@ -389,7 +390,7 @@ impl ScheduleStore for PgScheduleStore {
 
 impl ScheduleAdmin for PgScheduleStore {
     async fn list_pending(&self, limit: usize) -> Result<Vec<ScheduleSnapshot>, SchedulerError> {
-        let rows = sqlx::query(&self.list_pending_sql)
+        let rows = sqlx::query(AssertSqlSafe(self.list_pending_sql.clone()))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
             .await
@@ -401,7 +402,7 @@ impl ScheduleAdmin for PgScheduleStore {
         &self,
         limit: usize,
     ) -> Result<Vec<ScheduleSnapshot>, SchedulerError> {
-        let rows = sqlx::query(&self.list_dead_letter_sql)
+        let rows = sqlx::query(AssertSqlSafe(self.list_dead_letter_sql.clone()))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
             .await
@@ -410,7 +411,7 @@ impl ScheduleAdmin for PgScheduleStore {
     }
 
     async fn replay(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
-        let result = sqlx::query(&self.replay_sql)
+        let result = sqlx::query(AssertSqlSafe(self.replay_sql.clone()))
             .bind(schedule_id)
             .execute(&self.pool)
             .await

@@ -559,10 +559,12 @@ async fn scheduler_list_json_reports_pending() {
     let pool = sqlx::PgPool::connect(&url)
         .await
         .expect("must connect to test container");
-    sqlx::raw_sql(&schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap())
-        .execute(&pool)
-        .await
-        .expect("schema DDL must apply");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("schema DDL must apply");
     let store = PgScheduleStore::new(pool, "scheduled_messages").expect("table name must be valid");
     let message = ScheduledMessage::delay(
         Target::mediator(),
@@ -603,10 +605,12 @@ async fn scheduler_inspect_json_reports_seeded_schedule() {
     let pool = sqlx::PgPool::connect(&url)
         .await
         .expect("must connect to test container");
-    sqlx::raw_sql(&schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap())
-        .execute(&pool)
-        .await
-        .expect("schema DDL must apply");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("schema DDL must apply");
     let store = PgScheduleStore::new(pool, "scheduled_messages").expect("table name must be valid");
     let message = ScheduledMessage::delay(
         Target::mediator(),
@@ -654,10 +658,12 @@ async fn scheduler_inspect_unknown_id_fails_with_exit_code_1() {
     let pool = sqlx::PgPool::connect(&url)
         .await
         .expect("must connect to test container");
-    sqlx::raw_sql(&schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap())
-        .execute(&pool)
-        .await
-        .expect("schema DDL must apply");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("schema DDL must apply");
 
     Command::cargo_bin("hexeract")
         .unwrap()
@@ -694,10 +700,12 @@ async fn scheduler_dead_letter_list_and_replay_round_trip() {
     let pool = sqlx::PgPool::connect(&url)
         .await
         .expect("must connect to test container");
-    sqlx::raw_sql(&schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap())
-        .execute(&pool)
-        .await
-        .expect("schema DDL must apply");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        schema_ddl(Dialect::Postgres, "scheduled_messages").unwrap(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("schema DDL must apply");
     let store = PgScheduleStore::new(pool, "scheduled_messages").expect("table name must be valid");
     let message = ScheduledMessage::delay(
         Target::mediator(),

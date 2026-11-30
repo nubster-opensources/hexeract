@@ -1366,7 +1366,12 @@ mod tests {
             .last_published()
             .expect("the transport crossed its acceptance boundary");
 
-        tokio::time::advance(timeout - publish_latency).await;
+        tokio::time::advance(
+            timeout
+                .checked_sub(publish_latency)
+                .expect("the publish latency must stay below the timeout"),
+        )
+        .await;
         let error = request
             .await
             .expect_err("the reply wait receives only the remaining budget");
@@ -1519,8 +1524,12 @@ mod tests {
             deadline.anchor(SystemTime::now()),
             DeadlineReading::Live(_)
         ));
-        let earliest_allowed =
-            Deadline::from_wall_clock(before, timeout - Duration::from_millis(1));
+        let earliest_allowed = Deadline::from_wall_clock(
+            before,
+            timeout
+                .checked_sub(Duration::from_millis(1))
+                .expect("the timeout must exceed one millisecond"),
+        );
         let latest_allowed = Deadline::from_wall_clock(after, timeout);
         assert!(
             deadline >= earliest_allowed,
@@ -1559,8 +1568,12 @@ mod tests {
             deadline > Deadline::from_wall_clock(SystemTime::now(), Duration::from_millis(200)),
             "a ten minute call must publish a deadline far beyond the client default"
         );
-        let earliest_allowed =
-            Deadline::from_wall_clock(before, timeout - Duration::from_millis(1));
+        let earliest_allowed = Deadline::from_wall_clock(
+            before,
+            timeout
+                .checked_sub(Duration::from_millis(1))
+                .expect("the timeout must exceed one millisecond"),
+        );
         let latest_allowed = Deadline::from_wall_clock(after, timeout);
         assert!(
             deadline >= earliest_allowed,
