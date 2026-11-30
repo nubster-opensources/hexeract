@@ -24,6 +24,7 @@ use hexeract_scheduler::ScheduleSnapshot;
 use hexeract_scheduler::ScheduleStore;
 use hexeract_scheduler::ScheduledMessage;
 use hexeract_scheduler::SchedulerError;
+use sqlx::AssertSqlSafe;
 use sqlx::MySqlPool;
 use sqlx::Row;
 use time::PrimitiveDateTime;
@@ -199,7 +200,7 @@ impl MySqlScheduleStore {
     /// schedule exists; the acknowledgement methods fall back to this probe
     /// before deciding the schedule is absent.
     async fn ensure_exists(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
-        let row = sqlx::query(&self.exists_sql)
+        let row = sqlx::query(AssertSqlSafe(self.exists_sql.clone()))
             .bind(schedule_id)
             .fetch_optional(&self.pool)
             .await
@@ -221,7 +222,7 @@ impl ScheduleStore for MySqlScheduleStore {
         let (trigger_kind, cron_expr) = mapping::trigger_columns(&message.trigger)?;
         let (target_kind, routing_key) = mapping::target_columns(&message.target)?;
         let payload: serde_json::Value = serde_json::from_slice(&message.payload)?;
-        sqlx::query(&self.insert_sql)
+        sqlx::query(AssertSqlSafe(self.insert_sql.clone()))
             .bind(message.schedule_id)
             .bind(&message.event_type)
             .bind(payload)
@@ -247,7 +248,7 @@ impl ScheduleStore for MySqlScheduleStore {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
 
         // Step 1: select and lock the due rows.
-        let locked = sqlx::query(&self.claim_select_sql)
+        let locked = sqlx::query(AssertSqlSafe(self.claim_select_sql.clone()))
             .bind(limit)
             .fetch_all(&mut *tx)
             .await
@@ -264,7 +265,8 @@ impl ScheduleStore for MySqlScheduleStore {
 
         // Step 2: lease the locked rows and consume one attempt.
         let update_sql = statements::mysql_claim_update_sql(&self.table_name, ids.len());
-        let mut update = sqlx::query(&update_sql).bind(duration_to_micros(lease));
+        let mut update =
+            sqlx::query(AssertSqlSafe(update_sql.clone())).bind(duration_to_micros(lease));
         for id in &ids {
             update = update.bind(*id);
         }
@@ -273,7 +275,7 @@ impl ScheduleStore for MySqlScheduleStore {
         // Step 3: read the leased rows back with their stamped lease and
         // incremented attempt counter.
         let reselect_sql = statements::mysql_claim_reselect_sql(&self.table_name, ids.len());
-        let mut reselect = sqlx::query(&reselect_sql);
+        let mut reselect = sqlx::query(AssertSqlSafe(reselect_sql.clone()));
         for id in &ids {
             reselect = reselect.bind(*id);
         }
@@ -292,7 +294,7 @@ impl ScheduleStore for MySqlScheduleStore {
         schedule_id: Uuid,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.mark_delivered_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_delivered_sql.clone()))
             .bind(schedule_id)
             .bind(timestamp::to_primitive_utc(lease))
             .execute(&self.pool)
@@ -307,7 +309,7 @@ impl ScheduleStore for MySqlScheduleStore {
         next: SystemTime,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.reschedule_sql)
+        let result = sqlx::query(AssertSqlSafe(self.reschedule_sql.clone()))
             .bind(timestamp::to_primitive_utc(next))
             .bind(schedule_id)
             .bind(timestamp::to_primitive_utc(lease))
@@ -324,7 +326,7 @@ impl ScheduleStore for MySqlScheduleStore {
         error: &str,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.mark_failed_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_failed_sql.clone()))
             .bind(duration_to_micros(retry_in))
             .bind(error)
             .bind(schedule_id)
@@ -341,7 +343,7 @@ impl ScheduleStore for MySqlScheduleStore {
         error: &str,
         lease: SystemTime,
     ) -> Result<bool, SchedulerError> {
-        let result = sqlx::query(&self.mark_dead_lettered_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_dead_lettered_sql.clone()))
             .bind(error)
             .bind(schedule_id)
             .bind(timestamp::to_primitive_utc(lease))
@@ -352,7 +354,7 @@ impl ScheduleStore for MySqlScheduleStore {
     }
 
     async fn dead_letter_exhausted(&self) -> Result<u64, SchedulerError> {
-        let result = sqlx::query(&self.dead_letter_exhausted_sql)
+        let result = sqlx::query(AssertSqlSafe(self.dead_letter_exhausted_sql.clone()))
             .bind(DEAD_LETTER_EXHAUSTED_MESSAGE)
             .execute(&self.pool)
             .await
@@ -361,7 +363,7 @@ impl ScheduleStore for MySqlScheduleStore {
     }
 
     async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
-        let result = sqlx::query(&self.cancel_sql)
+        let result = sqlx::query(AssertSqlSafe(self.cancel_sql.clone()))
             .bind(schedule_id)
             .execute(&self.pool)
             .await
@@ -373,7 +375,7 @@ impl ScheduleStore for MySqlScheduleStore {
     }
 
     async fn set_paused(&self, schedule_id: Uuid, paused: bool) -> Result<(), SchedulerError> {
-        let result = sqlx::query(&self.set_paused_sql)
+        let result = sqlx::query(AssertSqlSafe(self.set_paused_sql.clone()))
             .bind(paused)
             .bind(schedule_id)
             .execute(&self.pool)
@@ -386,7 +388,7 @@ impl ScheduleStore for MySqlScheduleStore {
     }
 
     async fn inspect(&self, schedule_id: Uuid) -> Result<Option<ScheduleSnapshot>, SchedulerError> {
-        let row = sqlx::query(&self.inspect_sql)
+        let row = sqlx::query(AssertSqlSafe(self.inspect_sql.clone()))
             .bind(schedule_id)
             .fetch_optional(&self.pool)
             .await
@@ -400,14 +402,14 @@ impl ScheduleStore for MySqlScheduleStore {
         next: Option<SystemTime>,
     ) -> Result<(), SchedulerError> {
         let result = if let Some(next_time) = next {
-            sqlx::query(&self.resume_with_next_sql)
+            sqlx::query(AssertSqlSafe(self.resume_with_next_sql.clone()))
                 .bind(timestamp::to_primitive_utc(next_time))
                 .bind(schedule_id)
                 .execute(&self.pool)
                 .await
                 .map_err(database_error)?
         } else {
-            sqlx::query(&self.resume_only_sql)
+            sqlx::query(AssertSqlSafe(self.resume_only_sql.clone()))
                 .bind(schedule_id)
                 .execute(&self.pool)
                 .await
@@ -422,7 +424,7 @@ impl ScheduleStore for MySqlScheduleStore {
 
 impl ScheduleAdmin for MySqlScheduleStore {
     async fn list_pending(&self, limit: usize) -> Result<Vec<ScheduleSnapshot>, SchedulerError> {
-        let rows = sqlx::query(&self.list_pending_sql)
+        let rows = sqlx::query(AssertSqlSafe(self.list_pending_sql.clone()))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
             .await
@@ -434,7 +436,7 @@ impl ScheduleAdmin for MySqlScheduleStore {
         &self,
         limit: usize,
     ) -> Result<Vec<ScheduleSnapshot>, SchedulerError> {
-        let rows = sqlx::query(&self.list_dead_letter_sql)
+        let rows = sqlx::query(AssertSqlSafe(self.list_dead_letter_sql.clone()))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
             .await
@@ -443,7 +445,7 @@ impl ScheduleAdmin for MySqlScheduleStore {
     }
 
     async fn replay(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
-        let result = sqlx::query(&self.replay_sql)
+        let result = sqlx::query(AssertSqlSafe(self.replay_sql.clone()))
             .bind(schedule_id)
             .execute(&self.pool)
             .await

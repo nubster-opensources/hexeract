@@ -1544,7 +1544,9 @@ async fn worker_delays_retries_and_retry_count_survives_restart() {
         let timestamps = seen_at.lock().expect("timestamp mutex");
         let gap = timestamps[1].duration_since(timestamps[0]);
         assert!(
-            gap >= retry_delay - Duration::from_millis(50),
+            gap >= retry_delay
+                .checked_sub(Duration::from_millis(50))
+                .expect("the retry delay must exceed the tolerance"),
             "retries must be delayed by the wait queue TTL, got {gap:?}"
         );
     }

@@ -1,4 +1,4 @@
-msrv = "1.89"
+msrv = "1.94"
 
 doc-valid-idents = [
     "..",

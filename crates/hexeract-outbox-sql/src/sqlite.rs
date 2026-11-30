@@ -34,6 +34,7 @@ use hexeract_outbox::OutboxWorker;
 use hexeract_outbox::OutboxWorkerConfig;
 use hexeract_outbox::TypedHandler;
 use sqlx::Acquire;
+use sqlx::AssertSqlSafe;
 use sqlx::Row;
 use sqlx::Sqlite;
 use sqlx::SqlitePool;
@@ -127,7 +128,7 @@ struct DeadLetterSql {
 /// - [`OutboxError::Database`] if the connection or the DDL statement fails.
 pub async fn ensure_schema(pool: &SqlitePool, table_name: &str) -> Result<(), OutboxError> {
     let ddl = DIALECT.schema_ddl(table_name)?;
-    sqlx::raw_sql(&ddl)
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
         .execute(pool)
         .await
         .map_err(database_error)?;
@@ -222,7 +223,7 @@ impl OutboxStore for SqliteOutboxStore {
     ) -> Result<Vec<OutboxEnvelope>, OutboxError> {
         let limit = i64::try_from(batch_size).unwrap_or(i64::MAX);
         let max = i64::from(max_attempts);
-        let rows = sqlx::query(&self.poll_sql)
+        let rows = sqlx::query(AssertSqlSafe(self.poll_sql.clone()))
             .bind(max)
             .bind(limit)
             .fetch_all(&mut **tx)
@@ -257,7 +258,7 @@ impl OutboxStore for SqliteOutboxStore {
         claimed_attempt: u32,
     ) -> Result<bool, OutboxError> {
         let claimed_attempt = fence_value(claimed_attempt)?;
-        let result = sqlx::query(&self.mark_delivered_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_delivered_sql.clone()))
             .bind(event_id)
             .bind(claimed_attempt)
             .execute(&mut **tx)
@@ -277,7 +278,7 @@ impl OutboxStore for SqliteOutboxStore {
         let claimed_attempt = fence_value(claimed_attempt)?;
         // next_retry_at is computed as strftime('now', ?modifier) against the
         // DB clock (#230); bind the backoff as a strftime seconds modifier.
-        let result = sqlx::query(&self.mark_failed_sql)
+        let result = sqlx::query(AssertSqlSafe(self.mark_failed_sql.clone()))
             .bind(error)
             .bind(sqlite_seconds_modifier(retry_in))
             .bind(event_id)
@@ -307,12 +308,12 @@ impl OutboxStore for SqliteOutboxStore {
         // dead-lettering leaves nothing in the dead-letter table: the fence
         // is carried by the delete alone, and the copy is undone with it.
         let mut savepoint = (&mut *tx).begin().await.map_err(database_error)?;
-        sqlx::query(&dlq.insert_sql)
+        sqlx::query(AssertSqlSafe(dlq.insert_sql.clone()))
             .bind(event_id)
             .execute(&mut *savepoint)
             .await
             .map_err(database_error)?;
-        let removed = sqlx::query(&dlq.delete_sql)
+        let removed = sqlx::query(AssertSqlSafe(dlq.delete_sql.clone()))
             .bind(event_id)
             .bind(claimed_attempt)
             .execute(&mut *savepoint)
@@ -349,7 +350,8 @@ impl OutboxStore for SqliteOutboxStore {
         let bindable = bindable_claims(claims)?;
         // Lease anchored to the DB clock via strftime('now', ?modifier) (#230).
         let sql = DIALECT.claim_sql(&self.table_name, bindable.len());
-        let mut query = sqlx::query(&sql).bind(sqlite_seconds_modifier(lease_for));
+        let mut query =
+            sqlx::query(AssertSqlSafe(sql.clone())).bind(sqlite_seconds_modifier(lease_for));
         for (event_id, attempts) in &bindable {
             query = query.bind(*event_id).bind(*attempts);
         }
@@ -418,7 +420,7 @@ impl OutboxPublisher for SqliteOutboxPublisher {
         validate_event_type(E::EVENT_TYPE)?;
         let event_id = Uuid::now_v7();
         let payload = serde_json::to_value(event)?;
-        sqlx::query(&self.insert_sql)
+        sqlx::query(AssertSqlSafe(self.insert_sql.clone()))
             .bind(event_id)
             .bind(E::EVENT_TYPE)
             .bind(payload)
@@ -438,7 +440,7 @@ impl OutboxPublisher for SqliteOutboxPublisher {
         validate_event_type(E::EVENT_TYPE)?;
         let event_id = Uuid::now_v7();
         let payload = serde_json::to_value(event)?;
-        sqlx::query(&self.insert_sql)
+        sqlx::query(AssertSqlSafe(self.insert_sql.clone()))
             .bind(event_id)
             .bind(E::EVENT_TYPE)
             .bind(payload)
@@ -467,7 +469,7 @@ impl IdempotentOutboxEnqueue for SqliteOutboxPublisher {
         validate_event_type(event_type)?;
         let payload_value = serde_json::from_slice::<serde_json::Value>(payload)?;
         let mut tx = self.pool.begin().await.map_err(database_error)?;
-        let result = sqlx::query(&self.idempotent_insert_sql)
+        let result = sqlx::query(AssertSqlSafe(self.idempotent_insert_sql.clone()))
             .bind(event_id)
             .bind(event_type)
             .bind(payload_value)
@@ -660,7 +662,7 @@ pub async fn ensure_dead_letter_schema(
     table_name: &str,
 ) -> Result<(), OutboxError> {
     let ddl = DIALECT.dead_letter_schema_ddl(table_name)?;
-    sqlx::raw_sql(&ddl)
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
         .execute(pool)
         .await
         .map_err(database_error)?;

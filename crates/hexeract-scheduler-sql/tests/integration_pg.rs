@@ -15,6 +15,7 @@ use hexeract_scheduler::ScheduleStore;
 use hexeract_scheduler_sql::Dialect;
 use hexeract_scheduler_sql::PgScheduleStore;
 use hexeract_scheduler_sql::schema::schema_ddl;
+use sqlx::AssertSqlSafe;
 use sqlx::PgPool;
 use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
@@ -35,7 +36,7 @@ async fn setup() -> (ContainerAsync<Postgres>, PgScheduleStore) {
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
     let pool = PgPool::connect(&url).await.expect("connect");
     let ddl = schema_ddl(Dialect::Postgres, TABLE).expect("schema ddl");
-    sqlx::raw_sql(&ddl)
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
         .execute(&pool)
         .await
         .expect("schema apply");

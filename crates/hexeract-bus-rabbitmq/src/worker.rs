@@ -158,7 +158,7 @@ impl DeliveryDisposition {
 ///
 /// Marked `#[non_exhaustive]` so a future ack discipline can be added in a
 /// minor version: downstream `match` arms must include a wildcard `_` arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum AckMode {
     /// Ack only when the handler returns `Ok`. Handler failures are
@@ -166,6 +166,7 @@ pub enum AckMode {
     /// [`RabbitMqWorkerBuilder::retry_delay`], up to `max_attempts`,
     /// then routed to the dead-letter routing key if configured or
     /// dropped otherwise. At-least-once.
+    #[default]
     Manual,
     /// Acknowledge each delivery explicitly as soon as it is received,
     /// before the handler runs (`no_ack` is not set). Handler failures are
@@ -186,12 +187,6 @@ pub enum AckMode {
     /// [`RabbitMqWorkerBuilder::shutdown_grace`] and aborts the rest, and the
     /// message an aborted handler was working on is gone for good.
     Unacknowledged,
-}
-
-impl Default for AckMode {
-    fn default() -> Self {
-        Self::Manual
-    }
 }
 
 /// Whether `basic.qos` prefetch is honoured under the given ack mode.

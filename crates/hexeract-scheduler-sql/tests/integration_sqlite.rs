@@ -11,6 +11,7 @@
 use hexeract_scheduler_sql::Dialect;
 use hexeract_scheduler_sql::SqliteScheduleStore;
 use hexeract_scheduler_sql::schema::schema_ddl;
+use sqlx::AssertSqlSafe;
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
 use tempfile::NamedTempFile;
@@ -26,7 +27,7 @@ async fn setup() -> (NamedTempFile, SqliteScheduleStore) {
         .create_if_missing(true);
     let pool = SqlitePool::connect_with(options).await.expect("connect");
     let ddl = schema_ddl(Dialect::Sqlite, TABLE).expect("schema ddl");
-    sqlx::raw_sql(&ddl)
+    sqlx::raw_sql(AssertSqlSafe(ddl.clone()))
         .execute(&pool)
         .await
         .expect("schema apply");
