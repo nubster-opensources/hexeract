@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   verify:
-    uses: nubster-opensources/.github/.github/workflows/verify-action-pinning.yml@f209983496d020c167e6a5cb8f675275474cb11d # v1.4.0
+    uses: nubster-opensources/.github/.github/workflows/verify-action-pinning.yml@a1669063457f9e1f9b82993ddb1c2a274582fc22 # v1.4.2
