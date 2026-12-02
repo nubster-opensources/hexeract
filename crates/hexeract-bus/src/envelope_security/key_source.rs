@@ -17,6 +17,11 @@ use thiserror::Error;
 use super::identity::{Issuer, KeyId};
 
 /// Public key material verifying one publisher key.
+///
+/// Always a point of the prime-order subgroup: [`TryFrom<VerifyingKey>`] is
+/// the only way to build one, and it refuses small-order and mixed-order
+/// points, so a bad key fails when it is configured rather than on every
+/// envelope.
 #[derive(Debug, Clone)]
 pub struct VerificationKey(VerifyingKey);
 
@@ -24,13 +29,37 @@ impl VerificationKey {
     pub(crate) fn as_verifying_key(&self) -> &VerifyingKey {
         &self.0
     }
-}
 
-impl From<VerifyingKey> for VerificationKey {
-    fn from(key: VerifyingKey) -> Self {
+    /// Wrap a key without the subgroup check, so tests can prove that the
+    /// verifier still refuses a weak key that reached it.
+    #[cfg(test)]
+    pub(crate) fn from_unchecked(key: VerifyingKey) -> Self {
         Self(key)
     }
 }
+
+impl TryFrom<VerifyingKey> for VerificationKey {
+    type Error = InvalidVerificationKey;
+
+    fn try_from(key: VerifyingKey) -> Result<Self, Self::Error> {
+        // `is_weak` alone misses mixed-order points, and `is_torsion_free`
+        // alone accepts the identity: both checks are needed.
+        if key.is_weak() || !key.to_edwards().is_torsion_free() {
+            return Err(InvalidVerificationKey);
+        }
+        Ok(Self(key))
+    }
+}
+
+/// Failure raised when a verification key lies outside the prime-order
+/// subgroup.
+///
+/// Such a key is either of small order, which accepts forged signatures on
+/// almost every message, or of mixed order, which is nobody's public key.
+/// The message never carries key bytes.
+#[derive(Debug, Error)]
+#[error("verification key is outside the prime-order subgroup")]
+pub struct InvalidVerificationKey;
 
 /// Handle to the local signing key.
 ///
@@ -301,7 +330,8 @@ mod tests {
             .with_verification_key(
                 issuer.clone(),
                 KeyId::new("2026-09").expect("valid key id"),
-                VerificationKey::from(signing_key(1).verifying_key()),
+                VerificationKey::try_from(signing_key(1).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .with_revoked_key(issuer, KeyId::new("2026-06").expect("valid key id"))
             .build()
@@ -365,12 +395,14 @@ mod tests {
             .with_verification_key(
                 issuer.clone(),
                 previous.clone(),
-                VerificationKey::from(signing_key(1).verifying_key()),
+                VerificationKey::try_from(signing_key(1).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .with_verification_key(
                 issuer.clone(),
                 current.clone(),
-                VerificationKey::from(signing_key(2).verifying_key()),
+                VerificationKey::try_from(signing_key(2).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build();
 
@@ -522,5 +554,44 @@ mod tests {
         let rendered = format!("{source:?}");
 
         assert!(rendered.contains("redacted"), "rendered as {rendered}");
+    }
+
+    fn verifying_key_from_point(point: curve25519_dalek::edwards::EdwardsPoint) -> VerifyingKey {
+        VerifyingKey::from_bytes(&point.compress().to_bytes()).expect("point decodes")
+    }
+
+    #[test]
+    fn try_from_rejects_the_identity_point() {
+        let mut identity = [0_u8; 32];
+        identity[0] = 1;
+        let key = VerifyingKey::from_bytes(&identity).expect("identity decodes");
+
+        assert!(VerificationKey::try_from(key).is_err());
+    }
+
+    #[test]
+    fn try_from_rejects_a_point_of_order_eight() {
+        let key = verifying_key_from_point(curve25519_dalek::constants::EIGHT_TORSION[1]);
+
+        assert!(key.is_weak());
+        assert!(VerificationKey::try_from(key).is_err());
+    }
+
+    #[test]
+    fn try_from_rejects_a_point_of_mixed_order() {
+        let mixed = signing_key(1).verifying_key().to_edwards()
+            + curve25519_dalek::constants::EIGHT_TORSION[1];
+        let key = verifying_key_from_point(mixed);
+
+        assert!(!key.is_weak());
+        assert!(!key.to_edwards().is_torsion_free());
+        assert!(VerificationKey::try_from(key).is_err());
+    }
+
+    #[test]
+    fn try_from_accepts_an_ordinary_key() {
+        let key = signing_key(1).verifying_key();
+
+        assert!(VerificationKey::try_from(key).is_ok());
     }
 }

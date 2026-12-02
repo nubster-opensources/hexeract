@@ -32,6 +32,7 @@ trait-variant = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v7"] }
 
 [dev-dependencies]
+curve25519-dalek = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 trybuild = { workspace = true }

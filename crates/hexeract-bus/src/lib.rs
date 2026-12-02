@@ -122,6 +122,7 @@ pub use envelope_security::identity::Audience;
 pub use envelope_security::identity::Issuer;
 pub use envelope_security::identity::KeyId;
 pub use envelope_security::identity::SignatureAlgorithm;
+pub use envelope_security::key_source::InvalidVerificationKey;
 pub use envelope_security::key_source::KeySourceError;
 pub use envelope_security::key_source::SigningKeyHandle;
 pub use envelope_security::key_source::SigningKeySource;
