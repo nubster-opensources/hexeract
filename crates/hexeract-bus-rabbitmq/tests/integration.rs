@@ -438,7 +438,8 @@ fn required_inbound_security() -> InboundEnvelopeSecurity {
             .with_verification_key(
                 security_issuer(),
                 security_key_id(),
-                VerificationKey::from(security_signing_key().verifying_key()),
+                VerificationKey::try_from(security_signing_key().verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build(),
     );

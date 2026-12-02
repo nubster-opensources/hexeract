@@ -351,7 +351,8 @@ mod tests {
                 .with_verification_key(
                     issuer(),
                     KeyId::new("2026-09").expect("valid key id"),
-                    VerificationKey::from(SigningKey::from_bytes(&[7; 32]).verifying_key()),
+                    VerificationKey::try_from(SigningKey::from_bytes(&[7; 32]).verifying_key())
+                        .expect("test key is a valid verification key"),
                 )
                 .build(),
         );
