@@ -452,9 +452,10 @@ fn uri_announces_an_amqp_scheme(uri: &str) -> bool {
 ///
 /// `host` is the host lapin resolved, never the raw URI text, so the check
 /// covers exactly what the dialer will connect to. `localhost` is accepted by
-/// name because that is what lapin yields for an empty authority and for a
-/// bracketed IPv6 literal, and every address the platform routes back to the
-/// loopback interface is accepted numerically.
+/// name because that is what lapin yields for an empty authority, and every
+/// address the platform routes back to the loopback interface is accepted
+/// numerically, a bracketed IPv6 literal included: lapin hands it on as the
+/// bare address.
 fn is_plaintext_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
@@ -933,28 +934,35 @@ mod tests {
         }
     }
 
-    /// lapin reads the host with `Url::domain`, which yields `None` for a
-    /// bracketed IPv6 literal, so every `amqp://[...]` URI dials `localhost`.
-    /// The gate mirrors that instead of reading the literal itself: a gate
-    /// that disagreed with the dialer would be authorising a host nobody
-    /// connects to. If lapin ever honours the literal, this test fails and
-    /// the gate must follow it.
+    /// Since lapin 4.13, the dialer keeps a bracketed IPv6 literal and hands
+    /// it on as the bare address. Before, it read the host with `Url::domain`
+    /// and silently dialled `localhost` instead. The gate reads the host the
+    /// same way, so it judges the address that is actually dialled.
     #[test]
-    fn a_bracketed_ipv6_literal_follows_the_dialer_to_loopback() {
-        let config = RabbitMqConnectionConfig::default();
-
-        for uri in ["amqp://[::1]:5672", "amqp://[2001:db8::1]:5672"] {
+    fn a_bracketed_ipv6_literal_is_dialled_as_written() {
+        for (uri, address) in [
+            ("amqp://[::1]:5672", "::1"),
+            ("amqp://[2001:db8::1]:5672", "2001:db8::1"),
+        ] {
             let dialled = AMQPUri::from_str(uri)
                 .unwrap_or_else(|error| panic!("lapin must accept {uri}, got {error}"));
             assert_eq!(
-                dialled.authority.host, "localhost",
-                "lapin discards the bracketed literal of {uri}"
-            );
-            assert!(
-                ensure_transport_security(uri, &config).is_ok(),
-                "{uri} dials loopback, so the gate must agree"
+                dialled.authority.host, address,
+                "the dialer connects to the literal of {uri}"
             );
         }
+    }
+
+    /// A remote IPv6 literal is a remote host like any other: cleartext to it
+    /// would expose the broker password, so the gate refuses it.
+    #[test]
+    fn a_remote_ipv6_literal_is_refused_in_plaintext() {
+        let config = RabbitMqConnectionConfig::default();
+
+        let error = ensure_transport_security("amqp://user:s3cr3t@[2001:db8::1]:5672", &config)
+            .expect_err("remote plaintext over an IPv6 literal must be refused");
+        assert_eq!(error.is_retryable_connection(), Some(false));
+        assert!(!error.to_string().contains("s3cr3t"));
     }
 
     /// The opt-in is the only route to a remote plaintext broker, and without
