@@ -12,9 +12,10 @@ the raw URI text. Two consequences are worth knowing:
 
 - An empty authority means loopback. `amqp://` and `amqp:///%2f` are valid
   AMQP URIs for `localhost:5672` and stay accepted.
-- `lapin` discards a bracketed IPv6 literal and dials `localhost` instead, so
-  `amqp://[::1]:5672` works and `amqps://[2001:db8::1]:5671` does **not**
-  reach that address. Use a hostname for a remote IPv6 broker.
+- A bracketed IPv6 literal is dialled as written. `amqp://[::1]:5672` is
+  loopback and stays accepted; `amqp://[2001:db8::1]:5672` is a remote host
+  and is refused in cleartext. Hexeract requires `lapin` 4.13 or later:
+  earlier versions discarded the literal and dialled `localhost` instead.
 
 Change production broker URLs to `amqps://` and use
 `RabbitMqConnectionConfig::with_tls_config` when the broker uses a private CA
