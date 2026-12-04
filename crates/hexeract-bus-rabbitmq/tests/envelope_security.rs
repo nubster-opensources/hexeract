@@ -199,7 +199,8 @@ fn inbound_security() -> Arc<InboundEnvelopeSecurity> {
             .with_verification_key(
                 issuer(),
                 key_id(),
-                VerificationKey::from(signing_key().verifying_key()),
+                VerificationKey::try_from(signing_key().verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build(),
     );
@@ -219,7 +220,8 @@ fn inbound_security_allowing_unsigned() -> Arc<InboundEnvelopeSecurity> {
             .with_verification_key(
                 issuer(),
                 key_id(),
-                VerificationKey::from(signing_key().verifying_key()),
+                VerificationKey::try_from(signing_key().verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build(),
     );
@@ -274,12 +276,14 @@ fn inbound_security_trusting_both_issuers() -> Arc<InboundEnvelopeSecurity> {
             .with_verification_key(
                 issuer(),
                 key_id(),
-                VerificationKey::from(signing_key().verifying_key()),
+                VerificationKey::try_from(signing_key().verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .with_verification_key(
                 other_issuer(),
                 key_id(),
-                VerificationKey::from(other_signing_key().verifying_key()),
+                VerificationKey::try_from(other_signing_key().verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build(),
     );
@@ -1490,7 +1494,8 @@ async fn a_signed_reply_survives_the_request_reply_path() {
             .with_verification_key(
                 responder_issuer,
                 responder_key_id,
-                VerificationKey::from(SigningKey::from_bytes(&[21; 32]).verifying_key()),
+                VerificationKey::try_from(SigningKey::from_bytes(&[21; 32]).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build(),
     );
@@ -1729,7 +1734,8 @@ async fn a_caller_learns_which_issuer_signed_the_reply_it_received() {
             .with_verification_key(
                 responder_issuer,
                 responder_key_id,
-                VerificationKey::from(SigningKey::from_bytes(&[21; 32]).verifying_key()),
+                VerificationKey::try_from(SigningKey::from_bytes(&[21; 32]).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build(),
     );

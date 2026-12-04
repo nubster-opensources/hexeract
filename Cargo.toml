@@ -61,6 +61,7 @@ isochron = "0.1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 sha2 = { version = "0.11", default-features = false }
+curve25519-dalek = { version = "5", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

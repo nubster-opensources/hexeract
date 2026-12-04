@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, Verifier};
+use ed25519_dalek::Signature;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -102,8 +102,10 @@ impl<S: VerificationKeySource> EnvelopeVerifier<S> {
         };
         let representation = canonical_representation(envelope, &binding)?;
 
+        // `verify_strict` also refuses a small-order `R` and a weak key, which
+        // the cofactorless `Verifier::verify` accepts.
         key.as_verifying_key()
-            .verify(&representation, &signature)
+            .verify_strict(&representation, &signature)
             .map_err(|_error| EnvelopeSecurityError::SignatureMismatch)?;
 
         Ok(Some(VerifiedPrincipal::new(
@@ -161,7 +163,9 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use async_trait::async_trait;
-    use ed25519_dalek::SigningKey;
+    use curve25519_dalek::scalar::Scalar;
+    use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
+    use sha2::Digest;
     use uuid::Uuid;
 
     use super::super::key_source::{SigningKeyHandle, StaticKeySource};
@@ -333,7 +337,8 @@ mod tests {
             .with_verification_key(
                 issuer(),
                 key_id(),
-                VerificationKey::from(SigningKey::from_bytes(&[1; 32]).verifying_key()),
+                VerificationKey::try_from(SigningKey::from_bytes(&[1; 32]).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build();
         let config = EnvelopeSecurityConfig::builder()
@@ -592,7 +597,8 @@ mod tests {
             .with_verification_key(
                 issuer(),
                 key_id(),
-                VerificationKey::from(SigningKey::from_bytes(&[1; 32]).verifying_key()),
+                VerificationKey::try_from(SigningKey::from_bytes(&[1; 32]).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build();
         let config = EnvelopeSecurityConfig::builder()
@@ -623,7 +629,8 @@ mod tests {
             .with_verification_key(
                 issuer(),
                 key_id(),
-                VerificationKey::from(SigningKey::from_bytes(&[1; 32]).verifying_key()),
+                VerificationKey::try_from(SigningKey::from_bytes(&[1; 32]).verifying_key())
+                    .expect("test key is a valid verification key"),
             )
             .build();
         let config = EnvelopeSecurityConfig::builder()
@@ -833,7 +840,12 @@ mod tests {
         );
 
         let keys = StaticKeySource::builder()
-            .with_verification_key(issuer(), key_id(), VerificationKey::from(public_key))
+            .with_verification_key(
+                issuer(),
+                key_id(),
+                VerificationKey::try_from(public_key)
+                    .expect("test key is a valid verification key"),
+            )
             .build();
         let config = EnvelopeSecurityConfig::builder()
             .with_accepted_audience(audience())
@@ -853,5 +865,107 @@ mod tests {
             .expect("authenticated");
 
         assert_eq!(principal.issuer().as_str(), "billing-service");
+    }
+
+    fn with_forged_signature(envelope: &BusEnvelope, signature: &[u8; 64]) -> BusEnvelope {
+        with_replaced_security_header(
+            envelope,
+            SIGNATURE_HEADER,
+            &URL_SAFE_NO_PAD.encode(signature),
+        )
+    }
+
+    fn verifier_with_key(key: VerificationKey) -> EnvelopeVerifier<StaticKeySource> {
+        let keys = StaticKeySource::builder()
+            .with_verification_key(issuer(), key_id(), key)
+            .build();
+        let config = EnvelopeSecurityConfig::builder()
+            .with_accepted_audience(audience())
+            .build()
+            .expect("valid configuration");
+
+        EnvelopeVerifier::new(keys, config)
+    }
+
+    fn canonical_message_of(envelope: &BusEnvelope) -> Vec<u8> {
+        let issuer = issuer();
+        let audience = audience();
+        let key_id = key_id();
+        let binding = CanonicalBinding {
+            destination: DESTINATION,
+            issuer: &issuer,
+            audience: &audience,
+            key_id: &key_id,
+            algorithm: SignatureAlgorithm::Ed25519,
+        };
+
+        canonical_representation(envelope, &binding).expect("canonical representation")
+    }
+
+    #[tokio::test]
+    async fn refuses_a_forged_signature_under_a_weak_key() {
+        let mut identity = [0_u8; 32];
+        identity[0] = 1;
+        let weak_key = VerifyingKey::from_bytes(&identity).expect("identity decodes");
+        let mut forged = [0_u8; 64];
+        forged[0] = 1;
+        let envelope = with_forged_signature(&signed_envelope(), &forged);
+
+        let error = verifier_with_key(VerificationKey::from_unchecked(weak_key))
+            .verify(
+                &envelope,
+                &VerificationContext {
+                    destination: DESTINATION,
+                },
+            )
+            .await
+            .expect_err("weak key must not authenticate");
+
+        assert!(matches!(error, EnvelopeSecurityError::SignatureMismatch));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_signature_whose_commitment_has_a_weak_order() {
+        let signing_key = SigningKey::from_bytes(&[1; 32]);
+        let signed = signed_envelope();
+        let message = canonical_message_of(&signed);
+
+        let mut commitment = [0_u8; 32];
+        commitment[0] = 1;
+        let mut hasher = sha2::Sha512::new();
+        hasher.update(commitment);
+        hasher.update(signing_key.verifying_key().as_bytes());
+        hasher.update(&message);
+        let challenge = Scalar::from_bytes_mod_order_wide(&hasher.finalize().into());
+        let response = challenge * signing_key.to_scalar();
+
+        let mut forged = [0_u8; 64];
+        forged[..32].copy_from_slice(&commitment);
+        forged[32..].copy_from_slice(&response.to_bytes());
+
+        let cofactorless = Signature::from_bytes(&forged);
+        assert!(
+            signing_key
+                .verifying_key()
+                .verify(&message, &cofactorless)
+                .is_ok(),
+            "the forgery must pass cofactorless verification"
+        );
+
+        let envelope = with_forged_signature(&signed, &forged);
+        let key = VerificationKey::try_from(signing_key.verifying_key())
+            .expect("test key is a valid verification key");
+
+        let error = verifier_with_key(key)
+            .verify(
+                &envelope,
+                &VerificationContext {
+                    destination: DESTINATION,
+                },
+            )
+            .await
+            .expect_err("weak commitment must not authenticate");
+
+        assert!(matches!(error, EnvelopeSecurityError::SignatureMismatch));
     }
 }

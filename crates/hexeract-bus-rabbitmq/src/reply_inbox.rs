@@ -435,7 +435,8 @@ mod tests {
                     .with_verification_key(
                         issuer(),
                         key_id(),
-                        VerificationKey::from(signing_key().verifying_key()),
+                        VerificationKey::try_from(signing_key().verifying_key())
+                            .expect("test key is a valid verification key"),
                     )
                     .build(),
             );
@@ -451,7 +452,8 @@ mod tests {
                     .with_verification_key(
                         issuer(),
                         key_id(),
-                        VerificationKey::from(signing_key().verifying_key()),
+                        VerificationKey::try_from(signing_key().verifying_key())
+                            .expect("test key is a valid verification key"),
                     )
                     .build(),
             );
@@ -668,7 +670,8 @@ mod tests {
                 .with_verification_key(
                     issuer(),
                     key_id(),
-                    VerificationKey::from(signing_key().verifying_key()),
+                    VerificationKey::try_from(signing_key().verifying_key())
+                        .expect("test key is a valid verification key"),
                 )
                 .build();
             let spy: Arc<dyn VerificationKeySource> = Arc::new(SpyKeySource {
