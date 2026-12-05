@@ -148,6 +148,17 @@ let transport = RabbitMqTransport::new_with_config(
 .await?;
 
 // Step 2, once every producer is signing: consumers start verifying.
+// The configuration names the audience this consumer accepts; it cannot be
+// built without one. Add `.with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes)`
+// for the transition described below.
+let keys: Arc<dyn VerificationKeySource> = Arc::new(
+    StaticKeySource::builder()
+        .with_verification_key(Issuer::new("billing-service")?, KeyId::new("2026-09")?, billing_key)
+        .build(),
+);
+let config = EnvelopeSecurityConfig::new(Audience::new("orders-service")?);
+let inbound = Arc::new(InboundEnvelopeSecurity::new(keys, config));
+
 let worker = RabbitMqWorkerBuilder::new(connection)
     .queue("orders.work")
     .envelope_security(Arc::clone(&inbound))
