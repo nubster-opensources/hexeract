@@ -6,6 +6,11 @@
 //! ```sh
 //! cargo test -p hexeract-scheduler-sql --features sqlite --test integration_sqlite
 //! ```
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 #![cfg(feature = "sqlite")]
 
 use hexeract_scheduler_sql::Dialect;

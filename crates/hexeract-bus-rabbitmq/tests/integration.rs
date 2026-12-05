@@ -5,6 +5,11 @@
 //! container via `testcontainers`, declares a queue bound to the
 //! default exchange, publishes a message through
 //! [`RabbitMqTransport`], then consumes it back through `basic_get`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 
 use std::collections::HashMap;
 use std::time::Duration;

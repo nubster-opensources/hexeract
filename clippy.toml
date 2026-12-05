@@ -14,3 +14,6 @@ doc-valid-idents = [
     "Kafka",
     "GitHub",
 ]
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

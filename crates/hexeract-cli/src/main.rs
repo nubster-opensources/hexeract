@@ -29,11 +29,17 @@ fn main() {
         .with_writer(std::io::stderr)
         .init();
 
-    let result = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime must build")
-        .block_on(Cli::parse().run());
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("error: cannot start the async runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+    let result = runtime.block_on(Cli::parse().run());
 
     match result {
         Ok(()) => {}

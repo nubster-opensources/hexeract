@@ -9,6 +9,11 @@
 //!
 //! Every scenario lives in [`common`]: Postgres expresses the whole shared
 //! contract, competing-consumer scenario included.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 #![cfg(feature = "postgres")]
 
 mod common;
