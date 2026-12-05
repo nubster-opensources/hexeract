@@ -4,6 +4,11 @@
 //! in particular middleware composition (AC8), cross-task sharing through
 //! `Mediator::clone` (AC9) and end-to-end dispatch from middleware to
 //! handler and back (AC10).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 
 use std::sync::Arc;
 use std::sync::Mutex;
