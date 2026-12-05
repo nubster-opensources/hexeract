@@ -10,7 +10,7 @@
 [![Status](https://img.shields.io/badge/status-alpha-yellow)](#status)
 [![Made with Rust](https://img.shields.io/badge/made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 
-Hexeract is a server-side messaging framework written in Rust. It unifies an in-process mediator (CQRS), an external message bus (RabbitMQ), a transactional outbox/inbox and a durable message scheduler in a single coherent SDK. The framework relies on Rust's type system and procedural macros to provide compile-time guarantees in place of runtime reflection.
+Hexeract is a server-side messaging framework written in Rust. It unifies an in-process mediator (CQRS), an external message bus (RabbitMQ), a transactional outbox and a durable message scheduler in a single coherent SDK. The framework relies on Rust's type system and procedural macros to provide compile-time guarantees in place of runtime reflection.
 
 Hexeract is sponsored by [Nubster](https://nubster.com).
 
@@ -18,7 +18,7 @@ Hexeract is sponsored by [Nubster](https://nubster.com).
 
 ⏰ **v0.6.0: durable message scheduler shipped.** This release adds the time dimension: `hexeract-scheduler` schedules a message for later (one-shot delay or recurring cron) and drives it through a polling worker with lease-based claiming, bounded backoff with jitter and dead-lettering, dispatching to the mediator, the bus or the outbox. `hexeract-scheduler-sql` persists schedules on PostgreSQL, MySQL or SQLite, and `hexeract scheduler` gives operators schema, list, inspect and dead-letter replay commands. All changes to previously published crates are additive. Mediator, middlewares, the `#[handler]` macro and Bus RabbitMQ stay stable from v0.3.0.
 
-🚧 **v0.7.0: Request/Reply in progress, not yet released.** `hexeract-bus` gains a synchronous-over-async RPC surface: the `Request` trait, `RequestClient`, the `RequestError` taxonomy and the `RequestRegistry`/`PendingReply` rendezvous, plus `RequestHandler` and `RepliedHandler` on the responder side. `hexeract-bus-rabbitmq` gains the matching exclusive reply inbox, `connect_request_client` and `register_request_handler`. The code is complete on the feature branch; the crate versions stay at 0.6.0 and the release ships once every v0.7.0 issue is closed. See the CHANGELOG's `[Unreleased]` section and [`docs/explanation/roadmap.md`](./docs/explanation/roadmap.md).
+🚧 **v0.7.0: Request/Reply in progress, not yet released.** `hexeract-bus` gains a synchronous-over-async RPC surface: the `Request` trait, `RequestClient`, the `RequestError` taxonomy and the `RequestRegistry`/`PendingReply` rendezvous, plus `RequestHandler` and `RepliedHandler` on the responder side. `hexeract-bus-rabbitmq` gains the matching exclusive reply inbox, `connect_request_client` and `register_request_handler`. The code is on `main`; the crate versions stay at 0.6.0 and the release ships once every v0.7.0 issue is closed. See the CHANGELOG's `[Unreleased]` section and [`docs/explanation/roadmap.md`](./docs/explanation/roadmap.md).
 
 | Feature | v0.1.0 | v0.2.0 | v0.3.0 | v0.4.0 | v0.5.0 | v0.6.0 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Hexeract is sponsored by [Nubster](https://nubster.com).
 | Request and Reply (`Request`, `RequestClient`, `RequestHandler`) | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | 🚧 unreleased¹ |
 | Sagas | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later |
 
-¹ Implemented in code on the request-reply feature branch, pending release; not part of any tagged v0.6.0 artifact.
+¹ Implemented in code on `main`, pending release; not part of any tagged v0.6.0 artifact.
 
 See the [CHANGELOG](./CHANGELOG.md) for the detailed history.
 
@@ -295,8 +295,10 @@ The bet behind Hexeract is that Rust's compile-time guarantees turn the outbox p
 
 ## Roadmap
 
-Available today: Mediator, Bus, Outbox/Inbox, the durable Scheduler, and
-delivery reliability (dead-letter handling, publisher confirms, idempotency).
+Available today: Mediator, Bus, Outbox, the durable Scheduler, and
+delivery reliability (dead-letter handling, publisher confirms, idempotent
+outbox enqueue). The consumer-side Inbox (persistent deduplication) is planned
+for v0.8.0.
 
 Request/Reply is implemented in code (unreleased), see the CHANGELOG's
 `[Unreleased]` section. Planned: Sagas. See
