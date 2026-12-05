@@ -126,5 +126,3 @@ Request-reply is strictly one request, one reply: there is no streaming or multi
 - [Message and envelope](message-envelope.md)
 - [`hexeract-bus` API reference](../reference/hexeract-bus.md)
 - [`hexeract-bus-rabbitmq` API reference](../reference/hexeract-bus-rabbitmq.md)
-
-Neither reference page covers the request-reply surface yet. Until they do, the rustdoc of `hexeract-bus` is the per-item reference for `RequestClient`, `RequestHandler`, `RequestContext` and `RequestError`.

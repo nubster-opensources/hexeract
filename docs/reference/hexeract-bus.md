@@ -107,9 +107,108 @@ pub trait Handler<M: Message>: Send + Sync + 'static {
 
 Symmetric with `hexeract_outbox::Handler<E>`. Pairs with `TypedHandler<M, H>` (the adapter) and `ErasedHandler` (the dyn-safe form the worker dispatches against).
 
+### Request-reply
+
+The backend-agnostic half of request-reply. The model, the guarantees and the
+non-guarantees are explained in [Request-reply](../concepts/request-reply.md);
+this section lists the items. The RabbitMQ entry points that assemble them are
+on the [`hexeract-bus-rabbitmq` page](hexeract-bus-rabbitmq.md#request-reply).
+
+#### Declaring a request
+
+| Item | Role |
+| --- | --- |
+| `Request: Message` | A message that expects exactly one typed reply. Associated type `Reply: Message`. |
+| `Request::DESTINATION` | Routing key the request is published to. Defaults to `MESSAGE_TYPE`; override it when the request must reach a dedicated queue. |
+
+#### Caller side
+
+| Item | Role |
+| --- | --- |
+| `RequestClient<T: Transport>` | Typed client over any transport. Cheap to clone: clones share one registry, one reply inbox and one set of counters. Backends provide a constructor that wires it (RabbitMQ: `connect_request_client`). |
+| `RequestClient::new(transport, registry, reply_inbox, default_timeout, supervisor)` | Assemble a client from its collaborators, for a custom backend. |
+| `RequestClient::request(request)` | Publish `request` and await its reply under the client's default timeout. Returns `R::Reply`. |
+| `RequestClient::request_with(request, options)` | Same, with per-call `RequestOptions`. |
+| `RequestClient::request_authenticated(request)` / `request_with_authenticated(request, options)` | Same, but return `AuthenticatedReply<R::Reply>`, which also carries what the client established about the reply's signer. |
+| `RequestClient::close()` | Refuse new calls, wait for admitted publications to return from the transport, then wait for the reply consumer to stop. When it returns, the registry is closed and empty. |
+| `RequestClient::counters()` | `RequestClientCountersSnapshot`: `in_flight`, `started`, `succeeded`, `timed_out`, `remote_failed`, `transport_failed`, `refused`, `publication_unknown`, `invalid_reply`, `cancelled`, plus `replies: ReplyCountersSnapshot`. |
+| `AuthenticatedReply<T>` | `reply()`, `authentication()`, `into_parts()`. |
+| `ReplyAuthentication` | `NotEnforced` (the client verifies nothing), `WaivedUnsigned` (envelope security is configured and an unsigned reply was accepted under an explicit waiver), `Authenticated(VerifiedPrincipal)`. |
+| `RequestOptions` | `#[non_exhaustive]`, built with `RequestOptions::new()` and `with_timeout(duration)`, `with_destination(routing_key)`, `with_correlation_id(id)`. The timeout covers publication and the reply wait together; the correlation id joins an existing causal chain instead of opening a new one. |
+
+#### `RequestError`
+
+`#[non_exhaustive]`. Read the variants in terms of *whether the responder may
+have acted*, since that decides whether a retry is safe.
+
+| Variant | Responder may have acted? | Meaning |
+| --- | --- | --- |
+| `Encode(BusError)` | No | The request could not be encoded; the transport was never called. |
+| `AtCapacity` | No | The client already has `max_in_flight` calls awaiting a reply. Refused at once, never queued. |
+| `Closed` | No | The client was closed before the call was admitted. |
+| `Transport(BusError)` | No if the reply inbox was reconnecting, otherwise possibly | The reply inbox was reconnecting (refused before publication), publication failed, or the reply channel was lost while the call was in flight. |
+| `PublicationUnknown` | Yes | The client closed after the transport accepted the request and before a reply settled it. |
+| `Timeout { elapsed, last_rejection, rejected_deliveries }` | Yes | The one end-to-end local deadline expired. `last_rejection` and `rejected_deliveries` tell a silent responder from one whose every reply was refused. |
+| `Remote { error_type, request_id }` | Yes | The responder answered with an error reply. `error_type` is a `RemoteErrorType`; the detail stays in the responder's trace, indexed by `request_id`. |
+| `Protocol(ProtocolViolation)` | Yes, except `IdentityCollision` | `MissingHeader`, `UnsupportedVersion`, `UnexpectedReplyType`, `IdentityMismatch`, or `IdentityCollision` (raised at registration, before publication). |
+| `Decode(BusError)` | Yes | A well-formed reply whose payload does not decode into `R::Reply`. |
+
+#### Responder side
+
+| Item | Role |
+| --- | --- |
+| `RequestHandler<R: Request>` | `async fn handle(&self, request: R, ctx: &RequestContext<'_>) -> Result<R::Reply, Self::Error>`, with `type Error: Into<BusError>`. The request-reply counterpart of `Handler<M>`. |
+| `RequestContext<'a>` | `#[non_exhaustive]`. Fields `request_id`, `protocol_version`, `deadline: Option<LocalDeadline>`, `handler: &HandlerContext`. `remaining()` returns the time left before the caller's deadline. `new(request_id, protocol_version, handler)` and `with_deadline(deadline)` exist to unit-test a handler. |
+| `RepliedHandler<R, H, P>` | Adapts a `RequestHandler<R>` into the `ErasedHandler` a worker dispatches: validates `reply_to`, request identity, protocol version and deadline, runs the handler, then publishes the reply through `P: ReplyPublisher`. `new(handler, replies)`, `with_counters(handler, replies, counters)`, `counters()`. |
+| `ReplyPublisher` | Backend contract for publishing a reply, kept apart from application routing. `accept_destination(raw)` turns an untrusted `reply_to` into a `ReplyDestination` or refuses it with `ReplyDestinationError` (`Empty`, `TooLong`, `IllegalCharacter`, `OutsideReplyNamespace`). |
+| `ResponderCounters` / `ResponderCountersSnapshot` | Requests refused before the handler runs: `invalid_reply_to`, `invalid_request_id`, `unsupported_protocol_version`, `expired_deadline`, `invalid_deadline`, plus `reply_dropped_after_deadline`. |
+| `RemoteErrorPayload` | The wire payload of an error reply: `error_type` and `request_id`, no free-form text. Not a `Message`. |
+| `RemoteErrorType` | `Internal`, `Malformed`, `Unavailable`, `Unsupported`, `Expired`. `from_bus_error` collapses a `BusError` into one of them. |
+
+#### Deadlines
+
+| Item | Role |
+| --- | --- |
+| `Deadline` | Absolute wall-clock deadline carried in `x-hexeract-deadline` as Unix milliseconds. `after(timeout)`, `within_horizon(timeout)` (`None` past the one-hour horizon, in which case no header is sent), `from_unix_millis`, `to_unix_millis`, `anchor(now)`. |
+| `LocalDeadline` | The same deadline anchored on the local monotonic clock: `remaining()`, `is_expired()`, `as_instant()`. |
+| `DeadlineReading` | Result of reading the header: `Absent`, `Live(LocalDeadline)`, `Expired`, `Invalid(DeadlineViolation)`. |
+| `DeadlineViolation` | `Unreadable`, `BeyondHorizon`. |
+| `read_deadline(envelope, now)` | Reads the deadline header of an envelope and judges it against `now`. |
+
+#### Building a backend
+
+Items a custom transport needs to host request-reply. An application using a
+shipped backend does not touch them.
+
+| Item | Role |
+| --- | --- |
+| `RequestRegistry` | Rendezvous between waiting calls and reply deliveries, keyed by request identity. `new(max_in_flight)`, `register(request_id, expectation)`, `resolve(envelope, authentication)`, `record_undecodable()`, `drain()`, `close()`, `is_closed()`, `len()`, `is_empty()`, `counters()`. The first *valid* reply for a slot wins; a refused delivery leaves the slot pending. |
+| `DEFAULT_MAX_IN_FLIGHT` | `1024`. Zero admits no request at all. |
+| `RegisterRejection` | `AtCapacity`, `Closed`, `SlotOccupied`. |
+| `PendingReply<'a>` | RAII guard over one registered slot: `request_id()`, `wait()`, `last_rejection()`, `rejected_deliveries()`. Dropping it frees the slot. |
+| `ReplyExpectation`, `ReplyRejection`, `ReplyRejectionKind` | What a slot accepts, why a delivery was refused, and the operational category it is counted under (`Undecodable`, `Orphaned`, `Unauthenticated`, `Invalid`, `Duplicate`, `Late`). |
+| `ReplyCountersSnapshot` | Refused deliveries per `ReplyRejectionKind`. |
+| `TransportRefusal` | Why a transport refused a delivery before any verdict on its content, reported to `resolve`. |
+| `ReplyInboxState` | `Ready(name)` or `Reconnecting`, shared between the inbox supervisor and the client. |
+| `RequestClientSupervisor` | Binds the reply-inbox consumer task to the client so `close()` can wait for it. `spawn(cancel, task)`, `detached(cancel)` for a client with no consumer, `abort_handle()`. |
+
+#### Protocol constants
+
+| Item | Value |
+| --- | --- |
+| `PROTOCOL_VERSION` | `1` |
+| `PROTOCOL_VERSION_HEADER` | `x-hexeract-protocol-version` |
+| `REQUEST_ID_HEADER` | `x-hexeract-request-id` |
+| `REPLY_STATUS_HEADER` | `x-hexeract-reply-status`, valued `REPLY_STATUS_OK` (`ok`) or `REPLY_STATUS_ERROR` (`error`) |
+| `REPLY_ERROR_MESSAGE_TYPE` | `hexeract.rpc.error` |
+| `DEADLINE_HEADER` | `x-hexeract-deadline` |
+
+The wire rules behind these values are in
+[RPC protocol](../architecture/rpc-protocol.md).
+
 ### Re-exports
 
-`hexeract_bus` re-exports `BusEnvelope`, `BusError`, `Message`, `Transport`, `Handler`, `ErasedHandler`, `TypedHandler`, `BoxFuture`, plus the topology types `Exchange`, `ExchangeKind`, `Queue`, `Binding`, `RoutingKey` at the crate root.
+`hexeract_bus` re-exports `BusEnvelope`, `BusError`, `Message`, `Transport`, `Handler`, `ErasedHandler`, `TypedHandler`, `BoxFuture`, the topology types `Exchange`, `ExchangeKind`, `Queue`, `Binding`, `RoutingKey`, every request-reply item listed above and the envelope-security types at the crate root.
 
 ## Where to read next
 
@@ -117,3 +216,4 @@ Symmetric with `hexeract_outbox::Handler<E>`. Pairs with `TypedHandler<M, H>` (t
 - [Bus flow architecture](../architecture/bus-flow.md)
 - [Topology concept](../concepts/topology.md)
 - [Correlation ID concept](../concepts/correlation-id.md)
+- [Request-reply concept](../concepts/request-reply.md)
