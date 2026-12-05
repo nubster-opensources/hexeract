@@ -133,13 +133,46 @@ pub enum HandlersVerificationError {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// # use std::sync::Arc;
+/// # use hexeract_core::{
+/// #     Command, CommandHandler, HandlerContext, HexeractError, Notification,
+/// #     NotificationHandler, Query, QueryHandler,
+/// # };
+/// # use hexeract_mediator::MediatorBuilder;
+/// # struct CreateUser;
+/// # impl Command for CreateUser { type Output = u64; }
+/// # struct GetUser;
+/// # impl Query for GetUser { type Output = String; }
+/// # struct UserCreated;
+/// # impl Notification for UserCreated {}
+/// # struct UserRepository;
+/// # impl CommandHandler<CreateUser> for UserRepository {
+/// #     type Error = HexeractError;
+/// #     async fn handle(&self, _: CreateUser, _: &HandlerContext) -> Result<u64, HexeractError> { Ok(1) }
+/// # }
+/// # struct UserReadModel;
+/// # impl QueryHandler<GetUser> for UserReadModel {
+/// #     type Error = HexeractError;
+/// #     async fn handle(&self, _: GetUser, _: &HandlerContext) -> Result<String, HexeractError> { Ok(String::new()) }
+/// # }
+/// # struct AuditWriter;
+/// # struct EmailNotifier;
+/// # impl NotificationHandler<UserCreated> for AuditWriter {
+/// #     type Error = HexeractError;
+/// #     async fn handle(&self, _: Arc<UserCreated>, _: &HandlerContext) -> Result<(), HexeractError> { Ok(()) }
+/// # }
+/// # impl NotificationHandler<UserCreated> for EmailNotifier {
+/// #     type Error = HexeractError;
+/// #     async fn handle(&self, _: Arc<UserCreated>, _: &HandlerContext) -> Result<(), HexeractError> { Ok(()) }
+/// # }
 /// let mediator = MediatorBuilder::new()
 ///     .register_command_handler::<CreateUser, _>(UserRepository)
 ///     .register_query_handler::<GetUser, _>(UserReadModel)
 ///     .register_notification_handler::<UserCreated, _>(AuditWriter)
 ///     .register_notification_handler::<UserCreated, _>(EmailNotifier)
 ///     .build()?;
+/// # Ok::<(), hexeract_mediator::MediatorBuildError>(())
 /// ```
 pub struct MediatorBuilder {
     command_handlers: HashMap<TypeId, Arc<dyn ErasedCommandHandler>>,

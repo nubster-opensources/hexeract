@@ -462,21 +462,28 @@ impl IdempotentOutboxEnqueue for MySqlOutboxPublisher {
 /// pool. To avoid indefinite blocking under pressure, configure an acquire
 /// timeout on the `MySqlPool` before passing it here:
 ///
-/// ```rust,ignore
+/// ```no_run
+/// use hexeract_outbox_sql::MySqlOutboxWorkerBuilder;
 /// use sqlx::mysql::MySqlPoolOptions;
 /// use std::time::Duration;
 ///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let num_publishers: u32 = 4;
+///
 /// let pool = MySqlPoolOptions::new()
 ///     // 1 connection for the claim cycle + 1 per concurrent publisher + 2 headroom
-///     .max_connections(batch_size + num_publishers + 2)
+///     .max_connections(1 + num_publishers + 2)
 ///     // surface PoolTimeout instead of blocking indefinitely
 ///     .acquire_timeout(Duration::from_secs(5))
 ///     .connect("mysql://...")
 ///     .await?;
 ///
 /// let worker = MySqlOutboxWorkerBuilder::new(pool)
-///     .batch_size(batch_size)
+///     .batch_size(32)
 ///     .build()?;
+/// # drop(worker);
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// When `acquire_timeout` expires, [`OutboxStore::acquire`] returns

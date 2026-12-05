@@ -16,7 +16,7 @@
 //! "failed" exit events from `TracingMiddleware` are never emitted. The
 //! recommended order keeps the full entry-to-exit record in the span.
 //!
-//! ```ignore
+//! ```
 //! use std::time::Duration;
 //! use hexeract_mediator::MediatorBuilder;
 //! use hexeract_middleware::{TimeoutMiddleware, TracingMiddleware};
