@@ -17,7 +17,7 @@ mod parse;
 ///
 /// # Syntax
 ///
-/// ```ignore
+/// ```text
 /// #[handler(command)]
 /// impl MyHandler {
 ///     async fn handle(&self, cmd: CreateUser, ctx: &HandlerContext) -> Result<UserId, MyError> { ... }
@@ -28,6 +28,39 @@ mod parse;
 ///
 /// #[handler(notification)]
 /// async fn audit(n: Arc<UserCreated>, ctx: &HandlerContext) -> Result<(), MyError> { ... }
+/// ```
+///
+/// # Example
+///
+/// A free function handler gets a generated unit struct named after the
+/// function in `UpperCamelCase` with a `Handler` suffix, which is what the
+/// mediator registers:
+///
+/// ```
+/// use hexeract_core::{HandlerContext, HexeractError, Query};
+/// use hexeract_macros::handler;
+/// use hexeract_mediator::MediatorBuilder;
+///
+/// struct CountUsers;
+///
+/// impl Query for CountUsers {
+///     type Output = u32;
+/// }
+///
+/// #[handler(query)]
+/// async fn count_users(_q: CountUsers, _ctx: &HandlerContext) -> Result<u32, HexeractError> {
+///     Ok(3)
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mediator = MediatorBuilder::new()
+///     .register_query_handler::<CountUsers, _>(CountUsersHandler)
+///     .build()?;
+///
+/// assert_eq!(mediator.query(CountUsers).await?, 3);
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// Notification handlers receive the notification shared as `Arc<N>`, since the

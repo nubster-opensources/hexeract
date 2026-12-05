@@ -564,7 +564,7 @@ async fn connect_once(
 /// `testcontainers` in a test binary) must select one explicitly, once,
 /// before the first connection:
 ///
-/// ```rust,ignore
+/// ```no_run
 /// rustls::crypto::aws_lc_rs::default_provider()
 ///     .install_default()
 ///     .expect("the crypto provider must be selected once, before any TLS use");

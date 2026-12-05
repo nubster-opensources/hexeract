@@ -392,12 +392,22 @@ where
     /// [`CancellationToken`] is cancelled. Transient store errors are
     /// logged via `tracing` and the loop continues. Typical usage:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use hexeract_outbox::{OutboxStore, OutboxWorker};
+    /// use tokio_util::sync::CancellationToken;
+    ///
+    /// # async fn example<S>(worker: OutboxWorker<S>) -> Result<(), Box<dyn std::error::Error>>
+    /// # where
+    /// #     S: OutboxStore,
+    /// #     for<'a> S::Tx<'a>: Send,
+    /// # {
     /// let cancel = CancellationToken::new();
     /// let join = tokio::spawn(worker.run(cancel.clone()));
     /// // ...
     /// cancel.cancel();
     /// join.await??;
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// The return type is boxed to work around a current Rust compiler

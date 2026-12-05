@@ -492,10 +492,12 @@ impl IdempotentOutboxEnqueue for SqliteOutboxPublisher {
 /// take the other. To prevent a stuck writer from blocking `acquire()`
 /// indefinitely, set an acquire timeout on the pool:
 ///
-/// ```rust,ignore
+/// ```no_run
+/// use hexeract_outbox_sql::SqliteOutboxWorkerBuilder;
 /// use sqlx::sqlite::SqlitePoolOptions;
 /// use std::time::Duration;
 ///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let pool = SqlitePoolOptions::new()
 ///     .max_connections(2)
 ///     // surface PoolTimeout instead of blocking indefinitely
@@ -504,6 +506,9 @@ impl IdempotentOutboxEnqueue for SqliteOutboxPublisher {
 ///     .await?;
 ///
 /// let worker = SqliteOutboxWorkerBuilder::new(pool).build()?;
+/// # drop(worker);
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// When `acquire_timeout` expires, [`OutboxStore::acquire`] returns
