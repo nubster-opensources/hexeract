@@ -448,10 +448,7 @@ fn required_inbound_security() -> InboundEnvelopeSecurity {
             )
             .build(),
     );
-    let config = EnvelopeSecurityConfig::builder()
-        .with_accepted_audience(security_audience())
-        .build()
-        .expect("valid configuration");
+    let config = EnvelopeSecurityConfig::new(security_audience());
     InboundEnvelopeSecurity::new(keys, config)
 }
 

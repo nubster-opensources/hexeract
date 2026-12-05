@@ -731,11 +731,8 @@ mod tests {
     fn the_builder_carries_the_configured_envelope_security_into_the_config() {
         let security = Arc::new(InboundEnvelopeSecurity::new(
             Arc::new(StaticKeySource::builder().build()),
-            EnvelopeSecurityConfig::builder()
-                .with_policy(VerificationPolicy::Required)
-                .with_accepted_audience(Audience::new("ledger-service").expect("valid audience"))
-                .build()
-                .expect("valid configuration"),
+            EnvelopeSecurityConfig::new(Audience::new("ledger-service").expect("valid audience"))
+                .with_policy(VerificationPolicy::Required),
         ));
 
         let carried = RabbitMqRequestClientConfig::default()

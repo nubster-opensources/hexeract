@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
-use super::error::EnvelopeSecurityError;
 use super::identity::Audience;
 
 /// Minimum delay between two key-source refreshes.
 pub const DEFAULT_KEY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Floor of the key-refresh interval: a shorter value, zero included, is
+/// raised to it by [`EnvelopeSecurityConfig::with_key_refresh_interval`].
+pub const MIN_KEY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What a consumer does with an envelope carrying no valid signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +49,31 @@ impl VerificationPolicy {
 }
 
 /// Envelope security settings of one consumer.
+///
+/// Built with [`EnvelopeSecurityConfig::new`], which takes the first accepted
+/// audience, then adjusted with the `with_*` methods, each consuming and
+/// returning `Self`: the construction style of every configuration type in
+/// the workspace.
+///
+/// There is no [`Default`]: the default policy is
+/// [`VerificationPolicy::Required`], and a consumer that requires
+/// verification but accepts no audience would refuse every envelope. Taking
+/// the first audience in the constructor makes that configuration impossible
+/// to build, so no later check is needed and none can be forgotten.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use hexeract_bus::{Audience, EnvelopeSecurityConfig, VerificationPolicy};
+///
+/// let config = EnvelopeSecurityConfig::new(Audience::new("ledger-service")?)
+///     .with_accepted_audience(Audience::new("audit-service")?)
+///     .with_key_refresh_interval(Duration::from_secs(60));
+///
+/// assert_eq!(config.policy(), VerificationPolicy::Required);
+/// assert_eq!(config.accepted_audiences().len(), 2);
+/// # Ok::<(), hexeract_bus::EnvelopeSecurityError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct EnvelopeSecurityConfig {
     policy: VerificationPolicy,
@@ -54,50 +82,18 @@ pub struct EnvelopeSecurityConfig {
 }
 
 impl EnvelopeSecurityConfig {
-    /// Start building a configuration.
+    /// Accept envelopes addressed to `audience`, under
+    /// [`VerificationPolicy::Required`] and a key-refresh interval of
+    /// [`DEFAULT_KEY_REFRESH_INTERVAL`].
     #[must_use]
-    pub fn builder() -> EnvelopeSecurityConfigBuilder {
-        EnvelopeSecurityConfigBuilder::default()
-    }
-
-    /// The configured policy.
-    #[must_use]
-    pub fn policy(&self) -> VerificationPolicy {
-        self.policy
-    }
-
-    /// The audiences this consumer accepts an envelope for.
-    #[must_use]
-    pub fn accepted_audiences(&self) -> &[Audience] {
-        &self.accepted_audiences
-    }
-
-    /// Minimum delay between two key-source refreshes.
-    #[must_use]
-    pub fn key_refresh_interval(&self) -> Duration {
-        self.key_refresh_interval
-    }
-}
-
-/// Builder of an [`EnvelopeSecurityConfig`].
-#[derive(Debug)]
-pub struct EnvelopeSecurityConfigBuilder {
-    policy: VerificationPolicy,
-    accepted_audiences: Vec<Audience>,
-    key_refresh_interval: Duration,
-}
-
-impl Default for EnvelopeSecurityConfigBuilder {
-    fn default() -> Self {
+    pub fn new(audience: Audience) -> Self {
         Self {
             policy: VerificationPolicy::default(),
-            accepted_audiences: Vec::new(),
+            accepted_audiences: vec![audience],
             key_refresh_interval: DEFAULT_KEY_REFRESH_INTERVAL,
         }
     }
-}
 
-impl EnvelopeSecurityConfigBuilder {
     /// Set the verification policy.
     #[must_use]
     pub fn with_policy(mut self, policy: VerificationPolicy) -> Self {
@@ -105,7 +101,7 @@ impl EnvelopeSecurityConfigBuilder {
         self
     }
 
-    /// Accept envelopes addressed to `audience`.
+    /// Also accept envelopes addressed to `audience`.
     #[must_use]
     pub fn with_accepted_audience(mut self, audience: Audience) -> Self {
         self.accepted_audiences.push(audience);
@@ -117,46 +113,30 @@ impl EnvelopeSecurityConfigBuilder {
     /// This interval bounds how many times a stream of envelopes carrying an
     /// unrecognized key identifier can force the key source to reload, which
     /// otherwise turns into a network call against a vault on every such
-    /// envelope. A zero interval removes that bound entirely and is refused
-    /// by [`build`](Self::build). A very low but non-zero interval is
-    /// accepted, even though it weakens the protection close to nothing.
+    /// envelope. A value below [`MIN_KEY_REFRESH_INTERVAL`], zero included,
+    /// is raised to it: a zero interval would remove that bound entirely.
     #[must_use]
     pub fn with_key_refresh_interval(mut self, interval: Duration) -> Self {
-        self.key_refresh_interval = interval;
+        self.key_refresh_interval = interval.max(MIN_KEY_REFRESH_INTERVAL);
         self
     }
 
-    /// Freeze the configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EnvelopeSecurityError::MissingRequiredField`] when the policy
-    /// requires verification but no audience is accepted: such a consumer
-    /// would refuse every envelope, which is a configuration mistake rather
-    /// than a security stance.
-    ///
-    /// Returns [`EnvelopeSecurityError::InvalidConfiguration`] when the
-    /// key-refresh interval is zero: it would disable the rate limit that
-    /// bounds how often an unrecognized key identifier can force a key-source
-    /// reload.
-    pub fn build(self) -> Result<EnvelopeSecurityConfig, EnvelopeSecurityError> {
-        if self.policy == VerificationPolicy::Required && self.accepted_audiences.is_empty() {
-            return Err(EnvelopeSecurityError::MissingRequiredField {
-                field: "accepted_audiences",
-            });
-        }
+    /// The configured policy.
+    #[must_use]
+    pub fn policy(&self) -> VerificationPolicy {
+        self.policy
+    }
 
-        if self.key_refresh_interval.is_zero() {
-            return Err(EnvelopeSecurityError::InvalidConfiguration {
-                field: "key_refresh_interval",
-            });
-        }
+    /// The audiences this consumer accepts an envelope for. Never empty.
+    #[must_use]
+    pub fn accepted_audiences(&self) -> &[Audience] {
+        &self.accepted_audiences
+    }
 
-        Ok(EnvelopeSecurityConfig {
-            policy: self.policy,
-            accepted_audiences: self.accepted_audiences,
-            key_refresh_interval: self.key_refresh_interval,
-        })
+    /// Minimum delay between two key-source refreshes.
+    #[must_use]
+    pub fn key_refresh_interval(&self) -> Duration {
+        self.key_refresh_interval
     }
 }
 
@@ -187,35 +167,28 @@ mod tests {
     }
 
     #[test]
-    fn a_required_configuration_needs_at_least_one_accepted_audience() {
-        let error = EnvelopeSecurityConfig::builder()
-            .build()
-            .expect_err("no audience");
+    fn a_new_configuration_requires_verification_for_its_audience() {
+        let config = EnvelopeSecurityConfig::new(audience());
 
-        assert!(matches!(
-            error,
-            EnvelopeSecurityError::MissingRequiredField {
-                field: "accepted_audiences"
-            }
-        ));
+        assert_eq!(config.policy(), VerificationPolicy::Required);
+        assert_eq!(config.accepted_audiences(), [audience()]);
     }
 
     #[test]
-    fn an_opted_out_configuration_needs_no_audience() {
-        let config = EnvelopeSecurityConfig::builder()
-            .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes)
-            .build()
-            .expect("opted out");
+    fn the_opt_out_keeps_the_declared_audience() {
+        let config = EnvelopeSecurityConfig::new(audience())
+            .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes);
 
-        assert!(config.accepted_audiences().is_empty());
+        assert_eq!(
+            config.policy(),
+            VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes
+        );
+        assert_eq!(config.accepted_audiences(), [audience()]);
     }
 
     #[test]
     fn the_key_refresh_interval_defaults_to_thirty_seconds() {
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience());
 
         assert_eq!(config.key_refresh_interval(), DEFAULT_KEY_REFRESH_INTERVAL);
         assert_eq!(DEFAULT_KEY_REFRESH_INTERVAL, Duration::from_secs(30));
@@ -223,28 +196,29 @@ mod tests {
 
     #[test]
     fn every_declared_audience_is_kept() {
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .with_accepted_audience(Audience::new("audit-service").expect("valid audience"))
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience())
+            .with_accepted_audience(Audience::new("audit-service").expect("valid audience"));
 
         assert_eq!(config.accepted_audiences().len(), 2);
     }
 
     #[test]
-    fn a_zero_key_refresh_interval_is_refused() {
-        let error = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .with_key_refresh_interval(Duration::ZERO)
-            .build()
-            .expect_err("a zero interval disables the rate limit");
+    fn a_zero_key_refresh_interval_is_raised_to_the_floor() {
+        let config =
+            EnvelopeSecurityConfig::new(audience()).with_key_refresh_interval(Duration::ZERO);
 
-        assert!(matches!(
-            error,
-            EnvelopeSecurityError::InvalidConfiguration {
-                field: "key_refresh_interval"
-            }
-        ));
+        assert_eq!(config.key_refresh_interval(), MIN_KEY_REFRESH_INTERVAL);
+        assert!(!config.key_refresh_interval().is_zero());
+    }
+
+    #[test]
+    fn an_interval_below_the_floor_is_raised_and_one_above_is_kept() {
+        let below = EnvelopeSecurityConfig::new(audience())
+            .with_key_refresh_interval(Duration::from_millis(10));
+        let above = EnvelopeSecurityConfig::new(audience())
+            .with_key_refresh_interval(Duration::from_secs(5));
+
+        assert_eq!(below.key_refresh_interval(), MIN_KEY_REFRESH_INTERVAL);
+        assert_eq!(above.key_refresh_interval(), Duration::from_secs(5));
     }
 }

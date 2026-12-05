@@ -131,6 +131,7 @@ pub use envelope_security::key_source::VerificationKey;
 pub use envelope_security::key_source::VerificationKeySource;
 pub use envelope_security::policy::DEFAULT_KEY_REFRESH_INTERVAL;
 pub use envelope_security::policy::EnvelopeSecurityConfig;
+pub use envelope_security::policy::MIN_KEY_REFRESH_INTERVAL;
 pub use envelope_security::policy::VerificationPolicy;
 pub use envelope_security::principal::VerifiedPrincipal;
 pub use envelope_security::signer::EnvelopeSigner;

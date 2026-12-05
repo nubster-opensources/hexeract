@@ -421,11 +421,8 @@ mod tests {
         fn required_security_with_keys(
             keys: Arc<dyn VerificationKeySource>,
         ) -> InboundEnvelopeSecurity {
-            let config = EnvelopeSecurityConfig::builder()
-                .with_policy(VerificationPolicy::Required)
-                .with_accepted_audience(audience())
-                .build()
-                .expect("valid configuration");
+            let config =
+                EnvelopeSecurityConfig::new(audience()).with_policy(VerificationPolicy::Required);
             InboundEnvelopeSecurity::new(keys, config)
         }
 
@@ -457,11 +454,8 @@ mod tests {
                     )
                     .build(),
             );
-            let config = EnvelopeSecurityConfig::builder()
-                .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes)
-                .with_accepted_audience(audience())
-                .build()
-                .expect("valid configuration");
+            let config = EnvelopeSecurityConfig::new(audience())
+                .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes);
             InboundEnvelopeSecurity::new(keys, config)
         }
 

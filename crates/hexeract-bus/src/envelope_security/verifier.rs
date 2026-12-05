@@ -341,10 +341,7 @@ mod tests {
                     .expect("test key is a valid verification key"),
             )
             .build();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience());
 
         EnvelopeVerifier::new(keys, config)
     }
@@ -562,10 +559,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsigned_envelope_is_accepted_without_a_principal_under_the_opt_out() {
-        let config = EnvelopeSecurityConfig::builder()
-            .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes)
-            .build()
-            .expect("opted out");
+        let config = EnvelopeSecurityConfig::new(audience())
+            .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes);
         let verifier = EnvelopeVerifier::new(StaticKeySource::builder().build(), config);
         let envelope = BusEnvelope::restore_from_transport(
             Uuid::from_u128(1),
@@ -601,11 +596,8 @@ mod tests {
                     .expect("test key is a valid verification key"),
             )
             .build();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes)
-            .with_accepted_audience(audience())
-            .build()
-            .expect("opted out");
+        let config = EnvelopeSecurityConfig::new(audience())
+            .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes);
         let verifier = EnvelopeVerifier::new(keys, config);
         let mut envelope = signed_envelope();
         envelope.payload = b"{ }".to_vec();
@@ -633,10 +625,8 @@ mod tests {
                     .expect("test key is a valid verification key"),
             )
             .build();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(Audience::new("audit-service").expect("valid audience"))
-            .build()
-            .expect("valid configuration");
+        let config =
+            EnvelopeSecurityConfig::new(Audience::new("audit-service").expect("valid audience"));
         let verifier = EnvelopeVerifier::new(keys, config);
 
         let error = verifier
@@ -657,10 +647,7 @@ mod tests {
         let keys = StaticKeySource::builder()
             .with_revoked_key(issuer(), key_id())
             .build();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience());
         let verifier = EnvelopeVerifier::new(keys, config);
 
         let error = verifier
@@ -680,10 +667,7 @@ mod tests {
     async fn an_unsupported_algorithm_is_rejected_before_any_key_lookup() {
         let counting = CountingKeySource::default();
         let lookups = counting.lookups();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience());
         let verifier = EnvelopeVerifier::new(counting, config);
         let envelope =
             with_replaced_security_header(&signed_envelope(), ALGORITHM_HEADER, "rsa-pkcs1");
@@ -732,11 +716,8 @@ mod tests {
     async fn repeated_unknown_keys_trigger_a_single_refresh_within_the_interval() {
         let counting = CountingKeySource::default();
         let refreshes = counting.refreshes();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .with_key_refresh_interval(Duration::from_secs(60))
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience())
+            .with_key_refresh_interval(Duration::from_secs(60));
         let verifier = EnvelopeVerifier::new(counting, config);
 
         for _ in 0..10 {
@@ -758,11 +739,7 @@ mod tests {
         let counting = CountingKeySource::default();
         let refreshes = counting.refreshes();
         let interval = Duration::from_secs(60);
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .with_key_refresh_interval(interval)
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience()).with_key_refresh_interval(interval);
         let verifier = EnvelopeVerifier::new(counting, config);
         let context = VerificationContext {
             destination: DESTINATION,
@@ -847,10 +824,7 @@ mod tests {
                     .expect("test key is a valid verification key"),
             )
             .build();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience());
         let verifier = EnvelopeVerifier::new(keys, config);
 
         let principal = verifier
@@ -879,10 +853,7 @@ mod tests {
         let keys = StaticKeySource::builder()
             .with_verification_key(issuer(), key_id(), key)
             .build();
-        let config = EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .build()
-            .expect("valid configuration");
+        let config = EnvelopeSecurityConfig::new(audience());
 
         EnvelopeVerifier::new(keys, config)
     }
