@@ -1,6 +1,6 @@
 # Request-reply
 
-Hexeract's request-reply pattern layers a synchronous-over-async RPC call on top of the fire-and-forget bus: a caller publishes a typed request and awaits a typed reply, correlated back to it by a freshly minted identifier. This page covers the request registry and its drop-guard, the wire contract two independent processes agree on for a reply envelope, the ways a request can fail, and the lifecycle of the exclusive reply inbox.
+Hexeract's request-reply pattern layers a synchronous-over-async RPC call on top of the fire-and-forget bus: a caller publishes a typed request and awaits a typed reply, correlated back to it by a freshly minted identifier. This page covers the request registry and its drop-guard, the wire contract two independent processes agree on for a reply envelope, the ways a request can fail, the delivery guarantees, the security model, and the lifecycle of the exclusive reply inbox.
 
 ## The pattern
 
@@ -102,6 +102,73 @@ This is a deliberate asymmetry with the reply inbox described below: the inbox i
 - **`Transport(BusError)`**: the request could not be published, or the reply channel was lost, most notably when the reply inbox's connection drops and the supervisor drains the registry so every in-flight `PendingReply` fails fast instead of waiting out its timeout.
 - **`Decode(BusError)`**: a received reply's payload could not be decoded into `R::Reply` (or `RemoteErrorPayload` for an error reply). The request was necessarily published before that reply could exist, so the responder may already have acted; an automatic retry must account for duplicate execution.
 
+## Delivery guarantees
+
+Request-reply is a distributed call, not a local function call, and it keeps
+the bus's at-least-once contract on the responder side. The full list is in
+[RPC protocol: guarantees](../architecture/rpc-protocol.md#guarantees); what
+an application must design around is this:
+
+- **The request is acked only after its reply is confirmed.** Under the default
+  `AckMode::Manual`, the worker acks a request once the reply publish has been
+  confirmed by the broker. A crash in between redelivers the request, so the
+  handler runs again. Under `AckMode::AckOnReceive` the request is acked before
+  the handler runs and a crash loses it instead.
+- **Handlers must be idempotent.** The same logical call can reach a
+  `RequestHandler` more than once: after such a redelivery, or when a caller
+  retries a call that ended in `Timeout`, `PublicationUnknown`, `Remote` or
+  `Decode`. The framework does not deduplicate.
+- **No exactly-once, no persistent deduplication.** v0.7 does not remember which
+  requests it has already served. Persistent consumer-side deduplication and
+  replay resistance belong to the Inbox planned for v0.8.0
+  ([#447](https://github.com/nubster-opensources/hexeract/issues/447)); until
+  then, a handler keyed on `ctx.request_id` or on a business key is the only
+  dedup there is.
+- **The first valid reply wins.** Duplicates and late replies are counted and
+  dropped, never raised. A delivery that fails validation leaves the slot open
+  for the legitimate reply.
+- **No remote cancellation.** A caller that gives up only frees its own slot;
+  the handler runs to completion and its reply is dropped and counted (as
+  `late`, or `orphaned` once the identity has left the bounded memory of
+  retired calls).
+
+## Security and trust boundaries
+
+Request-reply crosses a broker, so it inherits every party that can touch the
+broker. The controls below are layered: each one closes a different gap, and
+none replaces another.
+
+| Threat | Control | Where it is configured |
+| --- | --- | --- |
+| Eavesdropping or tampering on the network | TLS. A cleartext `amqp://` URI to a host outside loopback is refused before any socket opens. | `amqps://` URI; [migration guide](../operations/migration-v0.6-v0.7.md#rabbitmq-plaintext-transport) |
+| An unknown process connecting to the broker | Broker credentials, optionally a client certificate (mTLS) against a private CA. | `RabbitMqConnectionConfig`; [TLS with a private CA or mTLS](../reference/hexeract-bus-rabbitmq.md#tls-with-a-private-ca-or-mtls) |
+| A legitimate broker user reaching another service's queues | Least-privilege permissions and one vhost per trust boundary. | Broker ACLs; [least-privilege topology](../architecture/rpc-protocol.md#least-privilege-topology) |
+| A forged request, or a forged reply racing the real one | Envelope signatures on both legs. A verifying consumer refuses an envelope whose issuer key is unknown, whose signature does not match, whose audience it does not accept, or whose signed destination differs from the queue it arrived on. The signature covers the payload, the identifiers, the timestamp and every header, deadline included. | Requests: `RabbitMqRequestClientConfig::with_outbound_envelope_security`, verified by `RabbitMqWorkerBuilder::envelope_security`. Replies: signed with the responder transport's security, verified by `RabbitMqRequestClientConfig::with_envelope_security`. See [envelope signing and verification](../reference/hexeract-bus-rabbitmq.md#envelope-signing-and-verification). |
+| A reply steered to an arbitrary queue | The reply publisher only publishes to the default exchange and only to a server-named `amq.gen-` inbox. | Built in |
+| Oversized or hostile metadata | Bounded AMQP metadata and the reserved `x-hexeract-*` namespace. | [Metadata limits](../reference/hexeract-bus-rabbitmq.md#metadata-limits) |
+
+What a verifying side learns is exposed: a responder reads the signer of the
+request in `ctx.handler.authentication`, a caller reads the signer of the reply
+through `request_authenticated`.
+
+Without envelope security, the request identity is the only thing tying a reply
+to its call, and it is **not an authorization boundary**: any principal allowed
+to publish through the default exchange can answer a call whose identity it can
+observe or guess. Validation stops such a reply from ending a call it does not
+match, not from being forged.
+
+What these controls do **not** cover, even all enabled:
+
+- **A malicious or compromised broker** still reads every payload, since
+  envelopes are signed, not encrypted. It can also drop, delay, duplicate or
+  replay messages. It cannot forge or alter a signed envelope, or reroute one
+  to another queue, without the verifying side refusing it.
+- **Replay of an authentic envelope** is not detected: a captured signed
+  request verifies again for as long as its key is trusted, bounded only by its
+  deadline. Replay resistance comes with the v0.8 Inbox.
+- **A compromised responder** that holds a valid signing key can sign any
+  reply. A signature proves which key signed, not that the signer behaved.
+
 ## The reply inbox lifecycle
 
 `connect_request_client` assembles a `RequestClient` backed by two independent RabbitMQ connections: an auto-recovering publisher connection for outgoing requests, and a separate, supervised connection dedicated to the reply inbox. The two must stay separate: lapin's native auto-recovery on the publisher side would keep a stale consumer stream alive across a broker drop and mask the outage from the supervisor that owns the inbox's lifecycle.
@@ -119,6 +186,12 @@ A call issued inside that window fails before publishing anything. `RequestClien
 ## Out of scope
 
 Request-reply is strictly one request, one reply: there is no streaming or multi-reply variant. A responder that needs to send more than one message back to a caller is a different pattern, one `RequestHandler` and `RepliedHandler` do not support.
+
+Also out of scope in this version:
+
+- **Fan-out of replies.** A request reaches one responder queue and the first valid reply settles the call; gathering answers from several responders is not supported.
+- **RabbitMQ Direct Reply-To.** The client uses its own exclusive, server-named inbox instead (see [Reply queue design](../reference/hexeract-bus-rabbitmq.md#reply-queue-design)). Direct Reply-To is not available as a default nor as an option.
+- **Remote cancellation.** See [Delivery guarantees](#delivery-guarantees).
 
 ## Where to read next
 
