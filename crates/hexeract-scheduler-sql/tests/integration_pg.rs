@@ -6,6 +6,11 @@
 //! ```sh
 //! cargo test -p hexeract-scheduler-sql --features postgres --test integration_pg -- --ignored
 //! ```
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 #![cfg(feature = "postgres")]
 
 use std::time::Duration;

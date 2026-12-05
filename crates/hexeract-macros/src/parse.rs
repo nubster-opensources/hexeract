@@ -436,20 +436,20 @@ fn extract_result_error(kind: HandlerKindArg, sig: &Signature) -> syn::Result<Ty
             "`Result` must have two type arguments",
         ));
     };
-    if args.args.len() != 2 {
+    let mut g = args.args.iter();
+    let (Some(first), Some(second), None) = (g.next(), g.next(), g.next()) else {
         return Err(syn::Error::new_spanned(
             return_ty,
             "`Result` must have exactly two type arguments",
         ));
-    }
-    let mut g = args.args.iter();
-    let GenericArgument::Type(output_ty) = g.next().expect("len was checked") else {
+    };
+    let GenericArgument::Type(output_ty) = first else {
         return Err(syn::Error::new_spanned(
             return_ty,
             "first `Result` type argument must be a type",
         ));
     };
-    let GenericArgument::Type(error_ty) = g.next().expect("len was checked") else {
+    let GenericArgument::Type(error_ty) = second else {
         return Err(syn::Error::new_spanned(
             return_ty,
             "second `Result` type argument must be a type",
