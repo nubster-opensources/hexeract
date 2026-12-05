@@ -168,9 +168,10 @@ connection rather than treating as descriptive metadata.
 
 **What this does not give you.** The payload is not encrypted: a hostile broker
 still reads every message. Replaying an authentic, unmodified message is not
-prevented. And a handler still cannot learn who signed the message it received,
-because the verified principal is not yet exposed to `HandlerContext`. Envelope
-security decides what reaches a handler, not what the handler knows.
+prevented. A handler learns who signed the message it received through
+`HandlerContext::authentication`, but nothing acts on that identity for it:
+envelope security decides what reaches a handler, and authorizing what a given
+signer may ask for remains the handler's job.
 
 ## Scheduler admin commands now enforce TLS
 

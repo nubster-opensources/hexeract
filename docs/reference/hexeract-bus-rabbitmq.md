@@ -267,6 +267,43 @@ long as its key is trusted. Replay is bounded by consumer-side deduplication,
 which is not shipped yet (the v0.8 inbox), so a deployment that needs
 at-most-once effects cannot rely on signing to get it.
 
+### Request-reply
+
+RabbitMQ entry points for the request-reply surface of
+[`hexeract-bus`](hexeract-bus.md#request-reply). The model and its guarantees
+are in [Request-reply](../concepts/request-reply.md).
+
+#### Caller side
+
+| Item | Role |
+| --- | --- |
+| `connect_request_client(uri, default_timeout, cancel)` | Returns a ready `RequestClient<RabbitMqTransport>`: a recovering publisher connection, a supervised connection for the reply inbox, an exclusive server-named inbox and its consumer, and a registry bounded at `DEFAULT_MAX_IN_FLIGHT`. Cancelling `cancel` stops the inbox consumer. Fails with `BusError::Connection` if either connection cannot be established, and refuses a cleartext `amqp://` URI to a host outside loopback before any socket opens. |
+| `connect_request_client_with_config(uri, default_timeout, cancel, config)` | Same, with a `RabbitMqRequestClientConfig`. |
+| `RabbitMqRequestClientConfig::default()` | Exactly the defaults of `connect_request_client`. |
+| `.with_max_in_flight(n)` | Calls awaiting a reply before `RequestError::AtCapacity` (default `DEFAULT_MAX_IN_FLIGHT`, 1024). Zero admits no request. |
+| `.with_connection_config(config)` | TLS and retry settings for both connections of the client. |
+| `.with_metadata_limits(limits)` | One set of [metadata limits](#metadata-limits) for the publisher and the reply inbox, including every inbox rebuilt after a reconnect. |
+| `.with_outbound_envelope_security(security)` | Sign the requests this client publishes. |
+| `.with_envelope_security(security)` | Verify the replies this client receives. Independent of signing; see [Envelope signing and verification](#envelope-signing-and-verification). |
+
+The reply inbox itself (declaration, consumer, reconnection) is internal to
+`connect_request_client` and not part of the public contract. Its design is
+described under [Reply queue design](#reply-queue-design), and its reconnect
+behaviour in [Request-reply](../concepts/request-reply.md).
+
+#### Responder side
+
+| Item | Role |
+| --- | --- |
+| `RabbitMqWorkerBuilder::register_request_handler::<R, _>(handler, transport)` | Wraps a `RequestHandler<R>` in a `RepliedHandler` and registers it under `R::MESSAGE_TYPE`, like `register_handler`. Replies go through a dedicated `RabbitMqReplyPublisher` built from `transport`'s connection, which always targets the AMQP default exchange: `transport`'s own exchange is never used for replies, only its connection, pool size and outbound envelope security. Registering the same type twice replaces the previous entry. |
+| `RabbitMqWorkerBuilder::register_request_handler_with_counters::<R, _>(handler, transport, counters)` | Same, with a `ResponderCounters` the caller keeps a clone of, to read the requests refused before the handler runs. |
+| `RabbitMqReplyPublisher::new(connection, pool_size, outbound_envelope_security)` | The `ReplyPublisher` the worker builds for you. Publishes to the default exchange only, accepts only an `amq.gen-` destination, and signs each reply when given an `OutboundEnvelopeSecurity`. Build it directly only to host `RepliedHandler` outside `RabbitMqWorker`. |
+
+The worker's ack mode governs the request delivery like any other: under the
+default `AckMode::Manual`, the request is acked only after the reply publish is
+confirmed by the broker, so a crash in between redelivers the request and the
+handler can run twice. Request handlers must be idempotent.
+
 ### Reply queue design
 
 A request client declares its own exclusive, auto-delete, server-named queue
@@ -297,4 +334,5 @@ Documented as POC / dev-convenience: declare your topology once at startup, not 
 - [Bus quick start](../getting-started/bus-quick-start.md)
 - [Bus flow architecture](../architecture/bus-flow.md)
 - [Worker concept](../concepts/worker.md)
-- Runnable example: `cargo run --example 03_bus_pubsub -p hexeract-examples`
+- [Request-reply concept](../concepts/request-reply.md)
+- Runnable examples: `cargo run --example 03_bus_pubsub -p hexeract-examples` (publish and consume), `cargo run --example 07_request_reply -p hexeract-examples` (request-reply)
