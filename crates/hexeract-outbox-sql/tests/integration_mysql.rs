@@ -9,6 +9,11 @@
 //!
 //! Every scenario lives in [`common`]: MySQL expresses the whole shared
 //! contract, competing-consumer scenario included.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 #![cfg(feature = "mysql")]
 
 mod common;

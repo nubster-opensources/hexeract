@@ -9,6 +9,11 @@
 //!
 //! Behaviour shared with the other dialects lives in [`common`]. Only what
 //! SQLite alone can express stays here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 #![cfg(feature = "sqlite")]
 
 mod common;

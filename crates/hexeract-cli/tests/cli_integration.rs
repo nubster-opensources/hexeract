@@ -10,6 +10,11 @@
 //! ```sh
 //! cargo test -p hexeract-cli -- --ignored
 //! ```
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside `#[test]` functions panic on purpose to fail the test"
+)]
 
 use std::io::Write;
 use std::time::Duration;

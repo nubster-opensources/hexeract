@@ -184,6 +184,10 @@ pub struct PooledChannel<'a> {
 impl PooledChannel<'_> {
     /// Borrow the underlying [`lapin::Channel`].
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "the channel is `Some` for the whole life of the guard; only `drop` takes it"
+    )]
     pub fn channel(&self) -> &Channel {
         self.channel
             .as_ref()

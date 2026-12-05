@@ -75,6 +75,8 @@ pedantic = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
 
 [profile.release]
 lto = "thin"
