@@ -51,8 +51,10 @@ use hexeract::bus_rabbitmq::declare_queue;
 use serde::Deserialize;
 use serde::Serialize;
 use testcontainers::ContainerAsync;
+use testcontainers::GenericImage;
+use testcontainers::core::IntoContainerPort;
+use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::rabbitmq::RabbitMq;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -278,8 +280,12 @@ impl RequestHandler<RelayedPing> for Relay {
 }
 
 /// Start a RabbitMQ container and return its AMQP connection uri.
-async fn setup_rabbit() -> Result<(ContainerAsync<RabbitMq>, String), Box<dyn Error>> {
-    let container = RabbitMq::default().start().await?;
+async fn setup_rabbit() -> Result<(ContainerAsync<GenericImage>, String), Box<dyn Error>> {
+    let container = GenericImage::new("rabbitmq", "4.4.1")
+        .with_exposed_port(5672.tcp())
+        .with_wait_for(WaitFor::message_on_stdout("Server startup complete"))
+        .start()
+        .await?;
     let host = container.get_host().await?;
     let port = container.get_host_port_ipv4(5672).await?;
     let uri = format!("amqp://{host}:{port}");
