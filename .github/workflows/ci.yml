@@ -79,6 +79,24 @@ jobs:
       - run: cargo check -p hexeract-outbox-sql --no-default-features --features ${{ matrix.backend }}
       - run: cargo check -p hexeract-scheduler-sql --no-default-features --features ${{ matrix.backend }}
 
+  fuzz-targets:
+    # The targets only run weekly (fuzz.yml). Compiling them here, on the
+    # stable toolchain with the cfg `cargo fuzz` would set, keeps a refactor
+    # from breaking them silently in between.
+    name: Fuzz targets compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.94.0"
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: fuzz
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+        env:
+          RUSTFLAGS: "--cfg fuzzing -D warnings"
+
   supply-chain:
     name: Supply chain
     runs-on: ubuntu-latest

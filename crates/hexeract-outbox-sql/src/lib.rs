@@ -24,6 +24,25 @@ compile_error!(
 /// SQL dialect differences absorbed by the backend stores.
 pub mod dialect;
 mod envelope;
+
+/// Fuzzing entry points for crate-private parsers.
+///
+/// Compiled only under `--cfg fuzzing`, which `cargo fuzz` sets: never part of
+/// the published API.
+#[cfg(all(fuzzing, feature = "sqlite"))]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// See the crate-private `parse_sqlite_utc`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the parser's error.
+    pub fn parse_sqlite_utc(
+        s: &str,
+    ) -> Result<std::time::SystemTime, hexeract_outbox::OutboxError> {
+        crate::envelope::parse_sqlite_utc(s)
+    }
+}
 mod fence;
 #[doc(hidden)]
 pub mod identifier;

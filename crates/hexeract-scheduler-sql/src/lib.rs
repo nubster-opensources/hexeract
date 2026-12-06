@@ -31,6 +31,25 @@ mod mapping;
 pub mod schema;
 mod statements;
 mod timestamp;
+
+/// Fuzzing entry points for crate-private parsers.
+///
+/// Compiled only under `--cfg fuzzing`, which `cargo fuzz` sets: never part of
+/// the published API.
+#[cfg(all(fuzzing, feature = "sqlite"))]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// See the crate-private `parse_sqlite_utc`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the parser's error.
+    pub fn parse_sqlite_utc(
+        s: &str,
+    ) -> Result<std::time::SystemTime, hexeract_scheduler::SchedulerError> {
+        crate::timestamp::parse_sqlite_utc(s)
+    }
+}
 mod validate;
 
 #[cfg(feature = "mysql")]
