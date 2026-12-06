@@ -27,6 +27,10 @@ cargo test --workspace --all-features
 
 On Windows, the full test gate can fail during compilation with `os error 1455`: the paging file is too small for the operation. This is a host memory limit, not a test failure, and the same command passes on the same code once the build parallelism is bounded: re-run it with `CARGO_BUILD_JOBS=2`.
 
+## Automated review of pull requests
+
+A pull request opened from a branch of this repository has its diff, title and description sent to an external AI model for review, after a secret scan has passed. Pull requests from forks are not sent. [SECURITY.md](SECURITY.md#ai-assisted-pull-request-review) details what is sent, where, and what to do if a secret slips through. Never put credentials, tokens or private data in a commit or a pull request description.
+
 ## Discussion before code
 
 Until v1.0, all design decisions go through a `discussion/` thread on the repository before any pull request is opened. This includes the public traits, the transport abstraction, the outbox schema and the saga state machine.
