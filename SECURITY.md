@@ -39,6 +39,17 @@ The following are explicitly **out of scope** for vulnerability reports:
 - Reports based on theoretical attacks without a working proof of concept.
 - Denial of service achievable only by malicious operators of the database backend the publisher and worker connect to. The threat model assumes a trusted database.
 
+## AI-assisted pull request review
+
+Every pull request opened from a branch of this repository is reviewed by an AI model, through `.github/workflows/ai-review.yml`. Contributors should know what leaves GitHub when that happens.
+
+- **What is sent.** The pull request's diff, its title and description, and excerpts of the changed files around each point the review raises, are sent to Mistral's API (`api.mistral.ai`). Nothing else from the repository is sent.
+- **What comes back.** The review is posted as comments on the pull request. To do that, the workflow runs with a token limited to `contents: read` and `pull-requests: write`. The review code lives in [`nubster-opensources/.github`](https://github.com/nubster-opensources/.github) and is pinned to a commit SHA, so an update to that repository changes nothing here until a pull request moves the pin. Moving the pin is reviewed like any other dependency update.
+- **What is skipped.** Pull requests from forks and from Dependabot are not reviewed. GitHub does not give them the Mistral key, so their content never reaches the API.
+- **Secret scan first.** Before the review starts, a `Secret scan` job runs [gitleaks](https://github.com/gitleaks/gitleaks), at a pinned version whose checksum is verified, over the pull request's commits and its description. If it finds anything, the review does not run and nothing is sent. The scan uses gitleaks' default rules plus `.gitleaks.toml`. That file exempts only the disposable TLS fixtures of the RabbitMQ tests. A change to `.gitleaks.toml` therefore deserves the same scrutiny as a change to the workflow.
+
+If a secret was pushed despite the scan, treat it as exposed, whether or not the review ran. Revoke or rotate it, then remove it from the branch. Deleting the commit does not undo what was already sent.
+
 ## Public security advisories
 
 Confirmed and fixed vulnerabilities are published on the security advisories page of the repository. RustSec advisories are also coordinated for severe issues when applicable.

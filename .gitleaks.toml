@@ -1,0 +1,13 @@
+# Secret-scan configuration for the gate in `.github/workflows/ai-review.yml`.
+#
+# Starts from gitleaks' default rules. The only exception is the disposable TLS
+# material the RabbitMQ integration tests run against: an unencrypted private
+# key and a client bundle that exist only to be public. The fixture README
+# records why they are safe to commit and how `regenerate.sh` rebuilds them.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Disposable TLS fixtures for the RabbitMQ integration tests"
+paths = ['''^crates/hexeract-bus-rabbitmq/tests/fixtures/tls/''']

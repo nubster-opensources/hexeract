@@ -10,7 +10,51 @@ permissions:
   pull-requests: write
 
 jobs:
+  # The review jobs below send this pull request's diff, its description and
+  # excerpts of the changed files to Mistral's API (see SECURITY.md). A secret
+  # committed by mistake would leave GitHub with them, so the review only
+  # starts once the commits and the description have been scanned clean.
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # gitleaks-action needs a paid licence for organisation repositories, so
+      # the release binary is installed directly, pinned to a version and
+      # checked against its published SHA-256 before it runs.
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Scan the pull request's commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gitleaks git --no-banner --redact --exit-code 1 \
+            --config .gitleaks.toml --log-opts="${BASE_SHA}..${HEAD_SHA}" .
+      - name: Scan the pull request's description
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" |
+            gitleaks stdin --no-banner --redact --exit-code 1 --config .gitleaks.toml
+
   team:
+    needs: secret-scan
     uses: nubster-opensources/.github/.github/workflows/ai-review.yml@b18d7f8b080510feaadd95e7e8dbdb237f761563 # v1.4.3
     with:
       pr-number: ${{ github.event.pull_request.number }}
@@ -19,6 +63,7 @@ jobs:
       mistral-api-key: ${{ secrets.MISTRAL_API_KEY }}
 
   describe:
+    needs: secret-scan
     uses: nubster-opensources/.github/.github/workflows/ai-review.yml@b18d7f8b080510feaadd95e7e8dbdb237f761563 # v1.4.3
     with:
       pr-number: ${{ github.event.pull_request.number }}
