@@ -91,6 +91,33 @@ async fn connecting_without_the_private_ca_is_refused_permanently() {
     );
 }
 
+/// The broker side of mutual TLS, which the positive tests cannot prove.
+///
+/// A client that trusts the broker but presents no certificate of its own must
+/// be refused. Without this, the suite would pass just as well against a broker
+/// that had stopped demanding client certificates, and the mutual half of the
+/// mTLS claim would go unverified whenever the broker's peer-verification
+/// defaults change. The retry budget is cut to a single attempt: what is under
+/// test is the refusal, not how the connect path classifies it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker"]
+async fn connecting_without_a_client_certificate_is_refused() {
+    let broker = harness::start_tls_rabbitmq().await;
+    let mut tls_config = harness::client_tls_config();
+    tls_config.identity = None;
+    let connection_config = RabbitMqConnectionConfig::default()
+        .with_tls_config(tls_config)
+        .with_retry_attempts(1);
+
+    let result = RabbitMqConnection::connect_with_config(broker.uri(), &connection_config).await;
+
+    assert!(
+        result.is_err(),
+        "a broker configured with fail_if_no_peer_cert must refuse a client that \
+         presents no certificate"
+    );
+}
+
 /// Presenting a client certificate is not the same as having a working
 /// session. This moves a real message across the mutually authenticated
 /// connection, so a regression that breaks the session after the handshake
@@ -115,7 +142,7 @@ async fn messages_round_trip_over_mutual_tls() {
         .queue_declare(
             queue_name.into(),
             QueueDeclareOptions {
-                durable: false,
+                durable: true,
                 exclusive: false,
                 auto_delete: true,
                 ..QueueDeclareOptions::default()

@@ -122,6 +122,12 @@ impl Queue {
     }
 
     /// Override the [`Self::durable`] flag and return the updated declaration.
+    ///
+    /// RabbitMQ 4 refuses, by default, a queue that is neither durable nor
+    /// [`exclusive`](Self::exclusive): the declaration fails with
+    /// `INTERNAL_ERROR` naming the deprecated `transient_nonexcl_queues`
+    /// feature. Turning durability off is therefore only accepted there on a
+    /// queue that is also exclusive.
     #[must_use]
     pub fn durable(mut self, value: bool) -> Self {
         self.durable = value;

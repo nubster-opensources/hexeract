@@ -45,8 +45,10 @@ use hexeract::mediator::MediatorBuilder;
 use serde::Deserialize;
 use serde::Serialize;
 use testcontainers::ContainerAsync;
+use testcontainers::GenericImage;
+use testcontainers::core::IntoContainerPort;
+use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::rabbitmq::RabbitMq;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -117,8 +119,12 @@ impl BusHandler<OrderPlaced> for PaymentBridge {
     }
 }
 
-async fn setup_rabbit() -> Result<(ContainerAsync<RabbitMq>, String), Box<dyn Error>> {
-    let container = RabbitMq::default().start().await?;
+async fn setup_rabbit() -> Result<(ContainerAsync<GenericImage>, String), Box<dyn Error>> {
+    let container = GenericImage::new("rabbitmq", "4.4.1")
+        .with_exposed_port(5672.tcp())
+        .with_wait_for(WaitFor::message_on_stdout("Server startup complete"))
+        .start()
+        .await?;
     let host = container.get_host().await?;
     let port = container.get_host_port_ipv4(5672).await?;
     let uri = format!("amqp://{host}:{port}");
@@ -134,9 +140,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let exchange = Exchange::new("orders.exchange", ExchangeKind::Topic)?
         .durable(false)
         .auto_delete(true);
-    let queue = Queue::new("orders.received")?
-        .durable(false)
-        .auto_delete(true);
+    let queue = Queue::new("orders.received")?.auto_delete(true);
     let routing_key = RoutingKey::new("orders.placed")?;
     let binding = Binding::new(&queue.name, &exchange.name, routing_key.clone())?;
 

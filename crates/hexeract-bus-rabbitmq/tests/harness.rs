@@ -32,13 +32,21 @@ use testcontainers::ImageExt;
 use testcontainers::core::IntoContainerPort;
 use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::rabbitmq::RabbitMq;
 use tokio::sync::Notify;
+
+/// The RabbitMQ image every broker in this suite runs.
+///
+/// Pinned to an exact release so a run is reproducible, and to a supported
+/// line so the client is exercised against a broker a deployment could
+/// actually be running. The plain variant is enough: nothing here talks to the
+/// management API, and the `-management` image only adds plugins to boot.
+const RABBITMQ_IMAGE: &str = "rabbitmq";
+const RABBITMQ_TAG: &str = "4.4.1";
 
 /// A running RabbitMQ test container, kept alive for the container's
 /// AMQP URI to stay reachable.
 pub(crate) struct RunningBroker {
-    container: ContainerAsync<RabbitMq>,
+    container: ContainerAsync<GenericImage>,
     host: String,
     port: u16,
     uri: String,
@@ -216,13 +224,15 @@ pub(crate) async fn start_rabbitmq() -> RunningBroker {
         BROKER_START_ATTEMPTS,
         BROKER_BOOT_BUDGET,
         async || {
-            RabbitMq::default()
+            GenericImage::new(RABBITMQ_IMAGE, RABBITMQ_TAG)
+                .with_exposed_port(5672.tcp())
+                .with_wait_for(WaitFor::seconds(1))
                 .start()
                 .await
                 .expect("rabbitmq container must start")
         },
-        async |container: &ContainerAsync<RabbitMq>| broker_log_reports_ready(container).await,
-        async |container: &ContainerAsync<RabbitMq>| container_streams(container).await,
+        async |container: &ContainerAsync<GenericImage>| broker_log_reports_ready(container).await,
+        async |container: &ContainerAsync<GenericImage>| container_streams(container).await,
     )
     .await;
     let host = container
@@ -261,17 +271,16 @@ fn install_test_crypto_provider() {
 
 /// Start a broker that serves only AMQPS and requires mutual TLS.
 pub(crate) async fn start_tls_rabbitmq() -> RunningTlsBroker {
-    // `loopback_users = none` restores a default this file overwrites. The
-    // official image ships its own `rabbitmq.conf` so that `guest` can log in
-    // from outside the container; copying ours over it takes that away, and
-    // `guest` reverts to loopback-only. The connection then arrives from the
-    // Docker gateway, is refused with ACCESS_REFUSED, and the failure looks
-    // like a TLS problem while TLS in fact succeeded.
+    // Added to `conf.d`, next to the image's own defaults, rather than written
+    // over `rabbitmq.conf`. The image grants `guest` access from outside the
+    // container in `conf.d/10-defaults.conf`; replacing the shipped
+    // configuration once took that away, `guest` reverted to loopback-only,
+    // and the connection from the Docker gateway was refused with
+    // ACCESS_REFUSED, a failure that looked like TLS while TLS had succeeded.
+    // Layering on top keeps that default without restating it here.
     const RABBITMQ_TLS_CONFIG: &str = r"
 listeners.tcp = none
 listeners.ssl.default = 5671
-
-loopback_users = none
 
 ssl_options.cacertfile = /etc/rabbitmq/tls/ca.pem
 ssl_options.certfile = /etc/rabbitmq/tls/server.pem
@@ -292,11 +301,11 @@ ssl_options.fail_if_no_peer_cert = true
         BROKER_START_ATTEMPTS,
         BROKER_BOOT_BUDGET,
         async || {
-            GenericImage::new("rabbitmq", "3.8.22-management")
+            GenericImage::new(RABBITMQ_IMAGE, RABBITMQ_TAG)
                 .with_exposed_port(5671.tcp())
                 .with_wait_for(WaitFor::seconds(1))
                 .with_copy_to(
-                    "/etc/rabbitmq/rabbitmq.conf",
+                    "/etc/rabbitmq/conf.d/90-hexeract-tls.conf",
                     RABBITMQ_TLS_CONFIG.as_bytes().to_vec(),
                 )
                 .with_copy_to(
