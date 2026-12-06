@@ -58,6 +58,10 @@ request. Contribution guidelines live in
   approve before merge.
 - The CI suite (`fmt`, `clippy`, `test`, `supply-chain`, `msrv-check`,
   `cargo-audit`) must be green before merge.
+- Advisory checks (`cargo audit` and `cargo deny check advisories`) also run
+  every Monday and on demand, so a RustSec advisory published against an
+  unchanged `Cargo.lock` surfaces without waiting for the next commit. A red
+  scheduled run is handled like a red pull request.
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/).
 - Merges to `main` are linear (rebase or squash). Merge commits are
   acceptable only when explicitly justified for traceability.
