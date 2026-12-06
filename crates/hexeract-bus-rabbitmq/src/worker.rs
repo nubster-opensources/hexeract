@@ -2477,13 +2477,11 @@ mod tests {
     fn inbound_security_with_policy(policy: VerificationPolicy) -> InboundEnvelopeSecurity {
         let keys: Arc<dyn hexeract_bus::VerificationKeySource> =
             Arc::new(hexeract_bus::StaticKeySource::builder().build());
-        let mut builder = hexeract_bus::EnvelopeSecurityConfig::builder().with_policy(policy);
-        if policy == VerificationPolicy::Required {
-            builder = builder.with_accepted_audience(
-                hexeract_bus::Audience::new("ledger-service").expect("valid audience"),
-            );
-        }
-        InboundEnvelopeSecurity::new(keys, builder.build().expect("valid configuration"))
+        let config = hexeract_bus::EnvelopeSecurityConfig::new(
+            hexeract_bus::Audience::new("ledger-service").expect("valid audience"),
+        )
+        .with_policy(policy);
+        InboundEnvelopeSecurity::new(keys, config)
     }
 
     #[test]
@@ -4148,11 +4146,7 @@ mod tests {
                     )
                     .build(),
             );
-            let config = EnvelopeSecurityConfig::builder()
-                .with_policy(policy)
-                .with_accepted_audience(audience())
-                .build()
-                .expect("valid configuration");
+            let config = EnvelopeSecurityConfig::new(audience()).with_policy(policy);
             InboundEnvelopeSecurity::new(keys, config)
         }
 

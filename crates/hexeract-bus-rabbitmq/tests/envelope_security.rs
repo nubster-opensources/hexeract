@@ -204,10 +204,7 @@ fn inbound_security() -> Arc<InboundEnvelopeSecurity> {
             )
             .build(),
     );
-    let config = EnvelopeSecurityConfig::builder()
-        .with_accepted_audience(audience())
-        .build()
-        .expect("valid configuration");
+    let config = EnvelopeSecurityConfig::new(audience());
     Arc::new(InboundEnvelopeSecurity::new(keys, config))
 }
 
@@ -225,11 +222,8 @@ fn inbound_security_allowing_unsigned() -> Arc<InboundEnvelopeSecurity> {
             )
             .build(),
     );
-    let config = EnvelopeSecurityConfig::builder()
-        .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes)
-        .with_accepted_audience(audience())
-        .build()
-        .expect("valid configuration");
+    let config = EnvelopeSecurityConfig::new(audience())
+        .with_policy(VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes);
     Arc::new(InboundEnvelopeSecurity::new(keys, config))
 }
 
@@ -287,10 +281,7 @@ fn inbound_security_trusting_both_issuers() -> Arc<InboundEnvelopeSecurity> {
             )
             .build(),
     );
-    let config = EnvelopeSecurityConfig::builder()
-        .with_accepted_audience(audience())
-        .build()
-        .expect("valid configuration");
+    let config = EnvelopeSecurityConfig::new(audience());
     Arc::new(InboundEnvelopeSecurity::new(keys, config))
 }
 
@@ -962,10 +953,7 @@ async fn an_unknown_key_triggers_exactly_one_refresh_for_twenty_envelopes() {
     let keys: Arc<dyn VerificationKeySource> = Arc::new(AlwaysUnknownKeySource {
         refreshes: Arc::clone(&refreshes),
     });
-    let config = EnvelopeSecurityConfig::builder()
-        .with_accepted_audience(audience())
-        .build()
-        .expect("valid configuration");
+    let config = EnvelopeSecurityConfig::new(audience());
     let security = Arc::new(InboundEnvelopeSecurity::new(keys, config));
 
     let attempts = harness::CallCounter::new();
@@ -1499,10 +1487,7 @@ async fn a_signed_reply_survives_the_request_reply_path() {
             )
             .build(),
     );
-    let caller_config = EnvelopeSecurityConfig::builder()
-        .with_accepted_audience(caller_audience)
-        .build()
-        .expect("valid configuration");
+    let caller_config = EnvelopeSecurityConfig::new(caller_audience);
     let caller_security = Arc::new(InboundEnvelopeSecurity::new(caller_keys, caller_config));
 
     let client_config =
@@ -1739,10 +1724,7 @@ async fn a_caller_learns_which_issuer_signed_the_reply_it_received() {
             )
             .build(),
     );
-    let caller_config = EnvelopeSecurityConfig::builder()
-        .with_accepted_audience(caller_audience)
-        .build()
-        .expect("valid configuration");
+    let caller_config = EnvelopeSecurityConfig::new(caller_audience);
     let caller_security = Arc::new(InboundEnvelopeSecurity::new(caller_keys, caller_config));
 
     let client_config =

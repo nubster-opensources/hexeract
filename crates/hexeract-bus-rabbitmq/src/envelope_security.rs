@@ -152,12 +152,9 @@ impl InboundEnvelopeSecurity {
     /// workers without making every one of them generic over its concrete
     /// type.
     ///
-    /// `config` is already validated by the time it reaches this
-    /// constructor: [`EnvelopeSecurityConfig::builder`]'s `build` refuses a
-    /// [`VerificationPolicy::Required`] policy that accepts no audience
-    /// before a value exists to pass here. This constructor does not repeat
-    /// that check, and does not need to: there is no way to obtain an
-    /// `EnvelopeSecurityConfig` that fails it.
+    /// `config` needs no validation here: [`EnvelopeSecurityConfig::new`]
+    /// takes the first accepted audience, so a configuration that requires
+    /// verification while accepting no audience cannot be built.
     #[must_use]
     pub fn new(keys: Arc<dyn VerificationKeySource>, config: EnvelopeSecurityConfig) -> Self {
         let policy = config.policy();
@@ -215,7 +212,6 @@ mod tests {
     use std::collections::HashMap;
 
     use ed25519_dalek::SigningKey;
-    use hexeract_bus::EnvelopeSecurityError;
     use hexeract_bus::KeyId;
     use hexeract_bus::SigningKeyHandle;
     use hexeract_bus::StaticKeySource;
@@ -232,10 +228,7 @@ mod tests {
     }
 
     fn required_config() -> EnvelopeSecurityConfig {
-        EnvelopeSecurityConfig::builder()
-            .with_accepted_audience(audience())
-            .build()
-            .expect("valid configuration")
+        EnvelopeSecurityConfig::new(audience())
     }
 
     #[test]
@@ -269,31 +262,6 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(Arc::strong_count(&shared), 1);
-    }
-
-    #[test]
-    fn an_inbound_security_rejects_a_required_policy_without_an_accepted_audience() {
-        let keys: Arc<dyn VerificationKeySource> = Arc::new(StaticKeySource::builder().build());
-
-        // The natural calling convention chains the builder straight into
-        // the facade constructor. Proving the refusal survives that chain,
-        // rather than calling `EnvelopeSecurityConfigBuilder::build` in
-        // isolation, is what shows this facade never gets a chance to swallow
-        // or re-validate it: an invalid configuration never produces a value
-        // `InboundEnvelopeSecurity::new` could accept in the first place.
-        let result = EnvelopeSecurityConfig::builder()
-            .build()
-            .map(|config| InboundEnvelopeSecurity::new(Arc::clone(&keys), config));
-
-        let error = result.expect_err(
-            "a required policy with no accepted audience must never reach InboundEnvelopeSecurity::new",
-        );
-        assert!(matches!(
-            error,
-            EnvelopeSecurityError::MissingRequiredField {
-                field: "accepted_audiences"
-            }
-        ));
     }
 
     #[test]
