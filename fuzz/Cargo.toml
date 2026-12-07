@@ -1,6 +1,7 @@
 [package]
 name = "hexeract-fuzz"
 version = "0.0.0"
+description = "cargo-fuzz targets for the Hexeract parsers that read attacker-influenced input"
 publish = false
 edition = "2024"
 license = "MIT OR Apache-2.0"

@@ -93,7 +93,9 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: fuzz
-      - run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+      # `fuzz/Cargo.lock` is not committed (see `fuzz/.gitignore`), so no
+      # `--locked`: dependencies resolve within the ranges of `fuzz/Cargo.toml`.
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
         env:
           RUSTFLAGS: "--cfg fuzzing -D warnings"
 
