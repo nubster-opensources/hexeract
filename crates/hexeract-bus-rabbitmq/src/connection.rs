@@ -18,9 +18,12 @@ use lapin::uri::{AMQPScheme, AMQPUri};
 ///
 /// Returns `scheme://***@host[:port][/vhost]` when a userinfo component
 /// is present, dropping the user and password entirely. When the URI is
-/// malformed enough that the host cannot be isolated, returns the static
-/// `"<redacted AMQP URI>"` so a raw, password-bearing string is never
-/// surfaced. The function never echoes the password under any input.
+/// malformed enough that the host cannot be isolated, or when the text before
+/// the first `:` is not an RFC 3986 scheme (such as a libpq
+/// `password=... host=...` string or a stray `user:pass@` prefix), returns
+/// the static `"<redacted AMQP URI>"` so a raw, password-bearing string is
+/// never surfaced. The function never echoes the password under any input:
+/// the `redact_uri` fuzz target in `fuzz/` checks it.
 ///
 /// The parsing is scheme-agnostic (it only looks for `scheme://` and a
 /// trailing `user:pass@` userinfo component), so it is reused by the
@@ -36,6 +39,12 @@ pub fn redact_uri(uri: &str) -> String {
             None => return "<redacted AMQP URI>".to_owned(),
         },
     };
+    // Anything but `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` means the
+    // split landed inside the credentials, which would then be echoed as the
+    // "scheme": `user:p@ss@host://x` splits its "scheme" as `user:p@ss@host`.
+    if !is_uri_scheme(scheme) {
+        return "<redacted AMQP URI>".to_owned();
+    }
     // Drop any userinfo (everything up to and including the last '@').
     let host_and_path = match rest.rsplit_once('@') {
         Some((_userinfo, host)) => host,
@@ -45,6 +54,13 @@ pub fn redact_uri(uri: &str) -> String {
         return "<redacted AMQP URI>".to_owned();
     }
     format!("{scheme}://***@{host_and_path}")
+}
+
+/// Whether `s` is a URI scheme per RFC 3986 section 3.1.
+fn is_uri_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// Connection properties for the supervised consumer/worker path.
@@ -1216,6 +1232,21 @@ mod tests {
         assert!(
             !redacted.contains("s3cr3t"),
             "password must never survive redaction, got {redacted}"
+        );
+    }
+
+    #[test]
+    fn redact_uri_refuses_a_scheme_that_holds_credentials() {
+        for uri in [
+            "user:s3cr3t@host://broker/vhost",
+            "password=s3cr3t:x host=db",
+            ":s3cr3t@host",
+        ] {
+            assert_eq!(redact_uri(uri), "<redacted AMQP URI>", "input {uri:?}");
+        }
+        assert_eq!(
+            redact_uri("postgresql+tls://u:s3cr3t@db:5432/app"),
+            "postgresql+tls://***@db:5432/app"
         );
     }
 

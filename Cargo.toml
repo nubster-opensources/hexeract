@@ -16,6 +16,8 @@ members = [
     "crates/hexeract-umbrella-tests",
     "crates/hexeract-examples",
 ]
+# Built by `cargo fuzz` on nightly, outside the workspace's stable toolchain.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.6.0"
@@ -68,6 +70,9 @@ unsafe_code = "deny"
 missing_docs = "warn"
 unreachable_pub = "warn"
 rust_2024_compatibility = { level = "warn", priority = -1 }
+# `cargo fuzz` builds every crate with `--cfg fuzzing`; the crates gate their
+# fuzz-only entry points on it (see `fuzz/README.md`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

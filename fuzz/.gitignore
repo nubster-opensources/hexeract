@@ -1,0 +1,8 @@
+target
+corpus
+artifacts
+coverage
+# Not committed: GitHub serves no diff for a lock file this large, and the
+# required AI review refuses a pull request it cannot read in full. The fuzz
+# crate is a test harness, resolved afresh on each run.
+Cargo.lock

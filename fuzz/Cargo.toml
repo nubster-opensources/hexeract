@@ -1,0 +1,64 @@
+[package]
+name = "hexeract-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for the Hexeract parsers that read attacker-influenced input"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Detached from the root workspace: `cargo fuzz` needs nightly and
+# sanitizer flags the workspace's pinned stable toolchain must not see.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hexeract-bus = { path = "../crates/hexeract-bus" }
+hexeract-bus-rabbitmq = { path = "../crates/hexeract-bus-rabbitmq" }
+hexeract-outbox = { path = "../crates/hexeract-outbox" }
+hexeract-outbox-sql = { path = "../crates/hexeract-outbox-sql", default-features = false, features = ["sqlite"] }
+hexeract-scheduler-sql = { path = "../crates/hexeract-scheduler-sql", default-features = false, features = ["sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+uuid = { version = "1", features = ["v4", "v7"] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "redact_uri"
+path = "fuzz_targets/redact_uri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bus_envelope_decode"
+path = "fuzz_targets/bus_envelope_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outbox_envelope_decode"
+path = "fuzz_targets/outbox_envelope_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "topology_toml"
+path = "fuzz_targets/topology_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sqlite_timestamp"
+path = "fuzz_targets/sqlite_timestamp.rs"
+test = false
+doc = false
+bench = false
