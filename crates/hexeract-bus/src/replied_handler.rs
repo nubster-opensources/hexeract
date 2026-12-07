@@ -172,17 +172,20 @@ where
         error: H::Error,
     ) -> Result<BusEnvelope, BusError> {
         let error: BusError = error.into();
+        let error_type = RemoteErrorType::from_bus_error(&error);
+        // Only the category is logged, never the error's text: a handler's
+        // error renders whatever it was built from (a connection string, a
+        // query, a downstream response body), and the framework cannot tell a
+        // harmless message from a secret one. A handler that wants its cause
+        // in the logs records it itself, at a call site that knows what it
+        // holds.
         tracing::error!(
             %request_id,
             message_type = R::MESSAGE_TYPE,
-            %error,
+            ?error_type,
             "request handler failed, replying with an opaque category"
         );
-        error_reply(
-            RemoteErrorType::from_bus_error(&error),
-            correlation_id,
-            request_id,
-        )
+        error_reply(error_type, correlation_id, request_id)
     }
 
     /// Publish `envelope` to `reply_to`, reporting a reply the broker returned
@@ -919,6 +922,65 @@ mod tests {
         let payload: RemoteErrorPayload =
             serde_json::from_slice(&recorded.payload).expect("payload must decode");
         assert_eq!(payload.error_type, RemoteErrorType::Internal);
+    }
+
+    /// The text of a handler's error reaches no span and no event either.
+    ///
+    /// The responder used to log it at `error` level with `%error`, so a
+    /// `BusError::Internal` built from a connection string printed that
+    /// string. Only the category is logged now.
+    #[tokio::test]
+    async fn an_internal_failure_message_never_reaches_a_span_or_an_event() {
+        const SECRET: &str = "connection to 10.0.0.7:5432 refused for user vault_admin";
+
+        struct FailingHandler;
+        impl RequestHandler<Ping> for FailingHandler {
+            type Error = BusError;
+            async fn handle(
+                &self,
+                _request: Ping,
+                _ctx: &RequestContext<'_>,
+            ) -> Result<Pong, BusError> {
+                Err(BusError::Internal(SECRET.to_owned()))
+            }
+        }
+
+        let (capture, _guard) = SpanCapture::install();
+        let publisher = Arc::new(RecordingReplyPublisher::default());
+        let handler = RepliedHandler::new(FailingHandler, Arc::clone(&publisher));
+        let request = request_envelope_with_id(Some("amq.gen-inbox"), RequestId::new());
+
+        handler
+            .handle(&request, &ctx())
+            .await
+            .expect("the error reply must publish");
+
+        let failure_events: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::ERROR)
+            .collect();
+        assert_eq!(
+            failure_events.len(),
+            1,
+            "the handler failure must still be logged once, got {failure_events:?}"
+        );
+        assert_eq!(
+            failure_events[0]
+                .fields
+                .get("error_type")
+                .map(String::as_str),
+            Some("Internal"),
+            "the log must name the category the caller receives"
+        );
+        for value in capture.every_field_value() {
+            for fragment in ["10.0.0.7", "5432", "vault_admin", "refused"] {
+                assert!(
+                    !value.contains(fragment),
+                    "internal detail {fragment} leaked into an observability field: {value}"
+                );
+            }
+        }
     }
 
     struct RecordingHandler {
@@ -1851,6 +1913,68 @@ mod tests {
             "a failed nominal reply publication must fail the request, got {result:?}"
         );
         assert_eq!(publisher.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// `handle` does not return before the reply publication returns.
+    ///
+    /// Under `AckMode::Manual` the worker acks the request only once `handle`
+    /// returns `Ok`, and the RabbitMQ reply publisher returns only once the
+    /// broker has confirmed the reply. This test pins the half this crate
+    /// owns: while the publication is still pending, as it is while waiting
+    /// for a confirm, `handle` stays pending too, so nothing upstream can
+    /// settle the request ahead of the confirm.
+    #[tokio::test]
+    async fn handle_stays_pending_until_the_reply_publication_returns() {
+        struct ConfirmGatedReplyPublisher {
+            started: tokio::sync::Notify,
+            confirm: tokio::sync::Notify,
+        }
+
+        impl ReplyPublisher for ConfirmGatedReplyPublisher {
+            fn publish_reply<'a>(
+                &'a self,
+                _destination: &'a ReplyDestination,
+                _envelope: &'a BusEnvelope,
+            ) -> BoxFuture<'a, Result<(), BusError>> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    self.confirm.notified().await;
+                    Ok(())
+                })
+            }
+
+            fn accept_destination(
+                &self,
+                raw: &str,
+            ) -> Result<ReplyDestination, ReplyDestinationError> {
+                accept_reply_namespace_destination(raw)
+            }
+        }
+
+        let publisher = Arc::new(ConfirmGatedReplyPublisher {
+            started: tokio::sync::Notify::new(),
+            confirm: tokio::sync::Notify::new(),
+        });
+        let handler = RepliedHandler::new(Echo, Arc::clone(&publisher));
+        let request = request_envelope(Some("amq.gen-inbox"));
+        let handler_ctx = ctx();
+
+        let mut handling = Box::pin(handler.handle(&request, &handler_ctx));
+        tokio::select! {
+            () = publisher.started.notified() => {}
+            result = &mut handling => panic!("handle returned before publishing its reply: {result:?}"),
+        }
+        tokio::task::yield_now().await;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(handling.as_mut(), &mut cx).is_pending(),
+            "handle must not return while the reply publication awaits its confirm"
+        );
+
+        publisher.confirm.notify_one();
+        handling
+            .await
+            .expect("handle must return Ok once the reply publication is confirmed");
     }
 
     /// The handler-error reply shares the same publication site as the

@@ -1466,6 +1466,46 @@ mod tests {
         );
     }
 
+    /// An abandoned publication gives its publication permit back.
+    ///
+    /// `close` waits until every admitted publication has dropped its
+    /// permit. A permit that outlived a cancelled or timed-out call would
+    /// therefore hang every later `close` forever, while the registry, the
+    /// only thing the slot tests look at, would read empty. Both ways of
+    /// abandoning a call that is stuck in the transport are covered: dropping
+    /// its future, and running out its timeout.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_publication_releases_its_permit_so_close_completes() {
+        let transport = Arc::new(GatedTransport::default());
+        let registry = Arc::new(RequestRegistry::default());
+        let client = gated_client(
+            Arc::clone(&transport),
+            Arc::clone(&registry),
+            Duration::from_millis(50),
+        );
+
+        let mut cancelled = Box::pin(client.request(Ping { seq: 1 }));
+        tokio::select! {
+            () = transport.wait_until_publish_started() => {}
+            result = &mut cancelled => panic!("publication unexpectedly completed: {result:?}"),
+        }
+        drop(cancelled);
+
+        let timed_out = client.request(Ping { seq: 2 }).await;
+        assert!(
+            matches!(timed_out, Err(RequestError::Timeout { .. })),
+            "a publication stuck past the timeout must time out: {timed_out:?}"
+        );
+        assert!(
+            transport.last_published().is_none(),
+            "neither abandoned publication crossed the transport gate"
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), client.close())
+            .await
+            .expect("close must not wait for a permit an abandoned publication still holds");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn nominal_round_trip_returns_typed_reply() {
         let transport = Arc::new(CapturingTransport::default());
