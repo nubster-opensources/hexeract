@@ -1875,11 +1875,6 @@ async fn an_unroutable_reply_is_dead_lettered_without_retry() {
 /// recovered. At rest, `in_flight` must read `0` and `started` must equal
 /// the sum of the eight outcome totals, both read through
 /// [`RequestClient::counters`].
-///
-/// Inert in this revision: `RequestClient::counters()` renders every
-/// call-level field as `0` (`replies` excepted), so the final assertion
-/// fails on `started`, not on a panic anywhere in the round trip itself,
-/// which is real, unmodified code.
 #[tokio::test]
 #[ignore = "requires Docker"]
 async fn counters_rest_correctly_after_a_forced_reconnect_and_a_fresh_successful_call() {

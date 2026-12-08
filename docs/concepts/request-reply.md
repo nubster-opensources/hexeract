@@ -1,6 +1,6 @@
 # Request-reply
 
-Hexeract's request-reply pattern layers a synchronous-over-async RPC call on top of the fire-and-forget bus: a caller publishes a typed request and awaits a typed reply, correlated back to it by a freshly minted identifier. This page covers the request registry and its drop-guard, the wire contract two independent processes agree on for a reply envelope, the ways a request can fail, the delivery guarantees, the security model, and the lifecycle of the exclusive reply inbox.
+Hexeract's request-reply pattern layers a synchronous-over-async RPC call on top of the fire-and-forget bus: a caller publishes a typed request and awaits a typed reply, correlated back to it by a freshly minted identifier. This page covers the request registry and its drop-guard, the wire contract two independent processes agree on for a reply envelope, the ways a request can fail, the delivery guarantees, the security model, and the lifecycle of the exclusive reply inbox. For a runnable walk-through of the nominal round trip, the causal chain, a timeout and a remote error between two services, run `cargo run --example 07_request_reply -p hexeract-examples` ([source](../../crates/hexeract-examples/examples/07_request_reply.rs)); it starts RabbitMQ through testcontainers, so it needs a running Docker daemon.
 
 ## The pattern
 
@@ -28,7 +28,7 @@ sequenceDiagram
 
 ## Request registry and the drop-guard
 
-`RequestRegistry` is the rendezvous point between a waiting caller and an inbound reply. The caller mints the identity, not the registry: `RequestClient` calls `RequestId::new()` and hands the result to `register(request_id, expectation)`, which opens a `tokio::sync::oneshot` channel and returns a `PendingReply`, an RAII guard over that channel. A caller therefore holds the identity before it registers, and the registry refuses an identity it already holds rather than minting a second one. The inbox consumer calls `resolve(envelope)` to route a delivered reply to its waiting slot by request identity, read from the reserved `x-hexeract-request-id` header; a delivery the registry refuses is logged at `debug` and counted, never raised as an error, and the first *valid* reply for a slot wins. A delivery that fails validation leaves the slot pending, so a flood of forged replies against a known identity cannot retire a call the legitimate responder has not answered yet.
+`RequestRegistry` is the rendezvous point between a waiting caller and an inbound reply. The caller mints the identity, not the registry: `RequestClient` calls `RequestId::new()` and hands the result to `register(request_id, expectation)`, which opens a `tokio::sync::oneshot` channel and returns a `PendingReply`, an RAII guard over that channel. A caller therefore holds the identity before it registers, and the registry refuses an identity it already holds rather than minting a second one. The inbox consumer calls `resolve(envelope, authentication)` to route a delivered reply to its waiting slot by request identity, read from the reserved `x-hexeract-request-id` header; a delivery the registry refuses is logged at `debug` and counted, never raised as an error, and the first *valid* reply for a slot wins. A delivery that fails validation leaves the slot pending, so a flood of forged replies against a known identity cannot retire a call the legitimate responder has not answered yet.
 
 Refused deliveries are observable without reading logs, which is what an operator instruments. `ReplyCountersSnapshot` carries six monotonic totals, reachable from `RequestClientCountersSnapshot::replies`: `undecodable` (no envelope could be reconstructed from the delivery), `orphaned` (absent, unparsable or never-seen identity), `unauthenticated` (the transport refused the delivery before reaching any verdict on its content), `invalid` (identity known, delivery refused by `accepts`), `duplicate` (identity already resolved by a valid reply) and `late` (identity abandoned before the delivery arrived). These paths log at `debug` by design rather than by omission: every one of them is reachable by anyone able to publish into a reply inbox, so a log line per hostile delivery would hand that publisher log amplification. The counters aggregate instead, and `RequestError::Timeout` carries the call's last refusal in its `last_rejection` field, so a caller that timed out because every delivery bearing its identity was refused learns it from the error it already has.
 
@@ -116,8 +116,9 @@ an application must design around is this:
   the handler runs and a crash loses it instead.
 - **Handlers must be idempotent.** The same logical call can reach a
   `RequestHandler` more than once: after such a redelivery, or when a caller
-  retries a call that ended in `Timeout`, `PublicationUnknown`, `Remote` or
-  `Decode`. The framework does not deduplicate.
+  retries a call that ended in `Timeout`, `PublicationUnknown`, `Remote`,
+  `Decode`, or `Transport` once the request was published (the reply channel
+  was lost while the call waited). The framework does not deduplicate.
 - **No exactly-once, no persistent deduplication.** v0.7 does not remember which
   requests it has already served. Persistent consumer-side deduplication and
   replay resistance belong to the Inbox planned for v0.8.0
