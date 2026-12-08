@@ -25,6 +25,27 @@ Hexeract emits `tracing` events on every poll cycle, dispatch, retry and ack. Th
 | `scheduled occurrence retried` | `hexeract-scheduler` | `warn` | `schedule_id`, `attempts`, `error` | A dispatch failed and the attempt budget is not yet exhausted |
 | `scheduled occurrence dead-lettered` | `hexeract-scheduler` | `error` | `schedule_id`, `attempts`, `error` | A dispatch failed and the attempt budget is exhausted |
 | `lease lost; occurrence settled by another worker` | `hexeract-scheduler` | `warn` | `schedule_id` | An acknowledgement (`mark_delivered`, `reschedule`, `mark_failed` or `mark_dead_lettered`) found the occurrence's lease no longer matched, meaning another worker already reclaimed and settled it |
+| `rpc request finished` | `hexeract-bus` | `warn` for `timed_out`, `transport_failed` and `invalid_reply`, `debug` otherwise | `outcome`, `elapsed_ms`, `cause` | A request-reply call ended, inside its `rpc.request` span |
+| `request without reply_to, dropping without running the handler` | `hexeract-bus` | `warn` | `message_type`, `correlation_id` | A request reached a responder with no `reply_to` |
+| `request carries an unusable reply_to, dropping without running the handler` | `hexeract-bus` | `warn` | `message_type`, `correlation_id`, `rejection` | The reply publisher refused the request's `reply_to` (outside `amq.gen-` on RabbitMQ) |
+| `request without a request id header, dropping without running the handler` | `hexeract-bus` | `warn` | `message_type`, `correlation_id` | `x-hexeract-request-id` absent |
+| `request with an unparsable request id header, dropping without running the handler` | `hexeract-bus` | `warn` | `message_type`, `correlation_id` | `x-hexeract-request-id` is not a UUID |
+| `request announces an unsupported protocol version, rejecting` | `hexeract-bus` | `warn` | `message_type` | Protocol version missing or unsupported; answered with `Unsupported` |
+| `request deadline already elapsed, dropping without running the handler` | `hexeract-bus` | `warn` | `message_type`, `request_id` | The caller's deadline passed before dispatch |
+| `request carries an unusable deadline, rejecting` | `hexeract-bus` | `warn` | `message_type`, `request_id`, `violation` | `x-hexeract-deadline` unreadable or beyond the one hour horizon; answered with `Malformed` |
+| `undecodable request, replying with an opaque category` | `hexeract-bus` | `warn` | `message_type`, `error` | The request payload did not decode; answered with `Malformed`. `error` is the generic serialization message, never the payload |
+| `request handler failed, replying with an opaque category` | `hexeract-bus` | `error` | `request_id`, `message_type`, `error_type` | The handler returned `Err`. Only the category the caller receives is logged, never the error's text: log the cause yourself in the handler if you need it |
+| `reply serialization failed, replying with an opaque category` | `hexeract-bus` | `error` | `request_id`, `message_type`, `error` | The handler's reply did not serialize; answered with `Internal` |
+| `deadline passed while handling, suppressing a reply nobody awaits` | `hexeract-bus` | `warn` | `message_type`, `request_id` | The handler finished after the caller's deadline; no reply is published |
+| `rpc reply inbox reconnect failed` | `hexeract-bus-rabbitmq` | `warn` | `phase` (`connect`, `channel`, `inbox`), plus `retryable` or `error` | One attempt to rebuild a request client's reply inbox failed; the supervisor retries |
+| `failed reply inbox connection abandoned before its close completed` | `hexeract-bus-rabbitmq` | `warn` | `timeout` | Cleanup of a failed reply inbox setup was cut short by cancellation or its deadline |
+
+Request-reply emits two spans, one per end of a call:
+
+- `rpc.request`, opened by `RequestClient` for each call. Fields: `destination`, `request_type`, `request_id`, `correlation_id`, and, once the call ends, `outcome`, `elapsed_ms`, `cause` and `remote_error_type`. `outcome` is one of `succeeded`, `timed_out`, `remote_failed`, `transport_failed`, `refused`, `publication_unknown`, `invalid_reply` or `cancelled`, the same taxonomy as `RequestClientCountersSnapshot`. `cause` is set only on `transport_failed`: `publication_failed`, `reply_channel_lost` or `reply_inbox_reconnecting`. `remote_error_type` is set only on `remote_failed` and names the category the responder sent (`Internal`, `Malformed`, `Unavailable`, `Unsupported`, `Expired`).
+- `rpc.respond`, opened by the responder for each request it handles. Fields: `request_type`, `correlation_id`, `request_id` (once the header has been read), `outcome` and `elapsed_ms`. `outcome` is one of `replied`, `replied_with_error`, `dropped`, `failed`, `suppressed_after_deadline` or `cancelled`.
+
+No span field carries a payload, a header value or an error's text.
 
 The scheduler also emits two spans: `scheduler.tick` (one per poll cycle, carries the `claimed` field) and `scheduler.dispatch` (one per settled occurrence, carries `schedule_id`, `trigger`, `attempt` and `lag_ms`). The `lag_ms` field measures the duration between the occurrence's `scheduled_for` time and the moment the worker picks it up. Sustained growth of `lag_ms` is the primary signal that the worker is falling behind the dispatch rate.
 
@@ -63,8 +84,15 @@ instrumentation of your own, only a periodic read.
 
 | Snapshot field | Read from | Counts |
 | --- | --- | --- |
-| `ReplyCountersSnapshot.invalid` | `RequestRegistry::counters()` | Replies whose request identity was known but which failed validation before the registry consumed the pending slot |
-| `ReplyCountersSnapshot.orphaned` | `RequestRegistry::counters()` | Replies with an absent, unparsable or unknown identity, a second reply to an already resolved call included |
+| `RequestClientCountersSnapshot.in_flight` | `RequestClient::counters()` | Calls admitted and not yet finished |
+| `RequestClientCountersSnapshot.started` | idem | Every call attempted, admitted or refused. At rest it equals the sum of the eight outcome fields below |
+| `RequestClientCountersSnapshot.succeeded`, `.timed_out`, `.remote_failed`, `.transport_failed`, `.refused`, `.publication_unknown`, `.invalid_reply`, `.cancelled` | idem | Calls by outcome, the same values as the `outcome` field of the `rpc.request` span |
+| `ReplyCountersSnapshot.undecodable` | `RequestClient::counters().replies` | Deliveries on the reply inbox from which no envelope could be reconstructed, an oversized one included |
+| `ReplyCountersSnapshot.unauthenticated` | idem | Replies refused by envelope verification before any verdict on their content |
+| `ReplyCountersSnapshot.invalid` | idem | Replies whose request identity was known but which failed validation before the registry consumed the pending slot |
+| `ReplyCountersSnapshot.duplicate` | idem | Replies for a call already resolved by a valid reply, typically a redelivery |
+| `ReplyCountersSnapshot.late` | idem | Replies for a call its caller had already abandoned (timed out, cancelled or drained) |
+| `ReplyCountersSnapshot.orphaned` | idem | Replies with an absent, unparsable or never-seen identity, and duplicate or late replies older than the registry's memory of the last `max_in_flight` retirements |
 | `ResponderCountersSnapshot.invalid_reply_to` | a retained `ResponderCounters` handle | Requests refused for an absent or policy-rejected reply destination |
 | `ResponderCountersSnapshot.invalid_request_id` | idem | Requests with an absent or unparsable `x-hexeract-request-id` |
 | `ResponderCountersSnapshot.unsupported_protocol_version` | idem | Requests announcing a missing or unsupported protocol version |
@@ -72,8 +100,9 @@ instrumentation of your own, only a periodic read.
 | `ResponderCountersSnapshot.invalid_deadline` | idem | Requests answered with a protocol error because their `x-hexeract-deadline` was unreadable or beyond the one hour horizon |
 | `ResponderCountersSnapshot.reply_dropped_after_deadline` | idem | Replies not published because the deadline passed while the handler ran, the work having already been done |
 
-The caller-side snapshot comes from the registry the client already owns. The
-responder-side handle is supplied at registration instead, because the worker
+The caller-side snapshot comes from the client itself, through
+`RequestClient::counters()`, whose `replies` field carries the registry's
+totals. The responder-side handle is supplied at registration instead, because the worker
 erases the handler it wraps, so keep a clone of it:
 
 ```rust
@@ -151,10 +180,9 @@ A single grep across log streams reconstructs the chain. For automated propagati
 
 ## OpenTelemetry
 
-OpenTelemetry span coverage is planned for a future release. Today the recommended setup is:
+Hexeract's spans are plain `tracing` spans, so `tracing-opentelemetry` exports them like any other: the `rpc.request` and `rpc.respond` spans of request-reply, and the `scheduler.tick` and `scheduler.dispatch` spans of the scheduler, need nothing more than the layer.
 
-1. Add `tracing-opentelemetry` to your application crate.
-2. Wrap your handler bodies in a span: `let _span = tracing::info_span!("handle", message_type, ...).entered();`.
-3. Propagate the W3C `traceparent` through the bus headers (set on `publish_with_headers`, read on the consumer side before entering the span).
+Two things are not covered yet:
 
-When that future release ships, Hexeract will instrument its own internal spans (publish, consume, dispatch) so this manual layer is no longer needed.
+1. The outbox and the plain bus publish, consume and dispatch paths open no span of their own. Wrap your handler bodies in one: `let _span = tracing::info_span!("handle", message_type, ...).entered();`.
+2. No trace context crosses the broker. `rpc.request` and `rpc.respond` are two separate traces, joined only by their shared `request_id` and `correlation_id` fields. To link them, propagate the W3C `traceparent` through the bus headers yourself (set on `publish_with_headers`, read on the consumer side before entering the span).

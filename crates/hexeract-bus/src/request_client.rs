@@ -388,10 +388,12 @@ impl<T: Transport> RequestClient<T> {
 
     /// Return a point-in-time snapshot of this client's call-level totals.
     ///
-    /// The `replies` field of the returned snapshot reflects this client's
-    /// [`RequestRegistry`], read for real; every other field is inert in
-    /// this revision: the implementation wires the counters this method
-    /// reads.
+    /// Every call this client finishes is counted under exactly one outcome,
+    /// the same one its `rpc.request` span records, and the `replies` field
+    /// carries the refused-delivery totals of this client's
+    /// [`RequestRegistry`]. See [`RequestClientCountersSnapshot`] for what
+    /// each field counts and why a snapshot taken while calls are in flight
+    /// is not an atomic reading.
     #[must_use]
     pub fn counters(&self) -> RequestClientCountersSnapshot {
         self.inner.counters.snapshot(self.inner.registry.counters())
