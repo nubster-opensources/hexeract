@@ -96,6 +96,7 @@ Request-reply is available in code on this branch but not yet released; see [`do
 
 ### Fixed
 
+- `hexeract-cli`: the binary's rustdoc is no longer generated. The binary and the `hexeract` facade library share a name, so rustdoc wrote both to `target/doc/hexeract/`. The binary's page overwrote the facade's, including on the published workspace rustdoc, and on Windows the second writer could make `cargo doc` fail. The CLI stays documented by `hexeract --help` and `docs/reference/cli.md`. (#487)
 - `hexeract-bus-rabbitmq`: the reply inbox supervisor of a `RequestClient` no longer reconnects in a hot loop when the inbox fails right after each successful reconnect, for example against a broker that lets the inbox be declared but refuses to consume from it. The reconnect policy only backed off failures of the reconnect itself; a run that fails less than `DEFAULT_RETRY_BASE_DELAY` after it started now waits that delay before the next reconnect. In-flight calls are still failed before the wait, and a run that lived longer still reconnects at once. (#442)
 - `hexeract-bus-rabbitmq`: concurrent publications now share the channel pool. The pooled channel was held until the broker confirm arrived, so one publication in flight per channel; it is now released as soon as the publish is sent, and the confirm is awaited on a clone of the channel. Recovery after a failed confirm is unchanged. (#344)
 - `hexeract-bus-rabbitmq`: the `no_ack` shutdown test waits for the handlers to start with a rendezvous instead of polling a counter. (#525)

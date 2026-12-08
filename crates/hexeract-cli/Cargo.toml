@@ -16,6 +16,11 @@ categories = ["command-line-utilities", "asynchronous"]
 [[bin]]
 name = "hexeract"
 path = "src/main.rs"
+# The binary shares its name with the `hexeract` facade library, and rustdoc
+# writes both to target/doc/hexeract/: the binary's page overwrote the facade's,
+# and on Windows the second writer can fail on the locked directory (#487).
+# The CLI is documented by `hexeract --help` and docs/reference/cli.md.
+doc = false
 
 [lints]
 workspace = true
