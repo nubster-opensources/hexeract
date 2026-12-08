@@ -283,6 +283,7 @@ are in [Request-reply](../concepts/request-reply.md).
 | `.with_max_in_flight(n)` | Calls awaiting a reply before `RequestError::AtCapacity` (default `DEFAULT_MAX_IN_FLIGHT`, 1024). Zero admits no request. |
 | `.with_connection_config(config)` | TLS and retry settings for both connections of the client. |
 | `.with_metadata_limits(limits)` | One set of [metadata limits](#metadata-limits) for the publisher and the reply inbox, including every inbox rebuilt after a reconnect. |
+| `.with_max_reply_payload_bytes(n)` | Largest reply body the inbox accepts (default `DEFAULT_MAX_PAYLOAD_BYTES`, 1 MiB, the worker's default bound on requests). A larger reply is counted `undecodable` and dropped before it is copied or deserialized; its call ends in `RequestError::Timeout`. Kept across reconnects. |
 | `.with_outbound_envelope_security(security)` | Sign the requests this client publishes. |
 | `.with_envelope_security(security)` | Verify the replies this client receives. Independent of signing; see [Envelope signing and verification](#envelope-signing-and-verification). |
 

@@ -44,7 +44,7 @@ use crate::envelope_security::{InboundEnvelopeSecurity, OutboundEnvelopeSecurity
 use crate::metadata::AmqpMetadataLimits;
 use crate::reply_inbox::{declare_reply_inbox, run_reply_inbox_with_limits};
 use crate::transport::{RabbitMqTransport, RabbitMqTransportConfig};
-use crate::worker::derive_required_envelope_fields;
+use crate::worker::{DEFAULT_MAX_PAYLOAD_BYTES, derive_required_envelope_fields};
 
 /// Maximum time spent closing a connection from a failed reply-inbox setup.
 ///
@@ -65,6 +65,7 @@ const FAILED_REPLY_INBOX_SETUP_CLOSE_TIMEOUT: Duration = DEFAULT_RETRY_BASE_DELA
 pub struct RabbitMqRequestClientConfig {
     max_in_flight: usize,
     connection_config: RabbitMqConnectionConfig,
+    max_reply_payload_bytes: usize,
     metadata_limits: AmqpMetadataLimits,
     envelope_security: Option<Arc<InboundEnvelopeSecurity>>,
     outbound_envelope_security: Option<Arc<OutboundEnvelopeSecurity>>,
@@ -75,6 +76,7 @@ impl Default for RabbitMqRequestClientConfig {
         Self {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             connection_config: RabbitMqConnectionConfig::default(),
+            max_reply_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             metadata_limits: AmqpMetadataLimits::default(),
             envelope_security: None,
             outbound_envelope_security: None,
@@ -108,6 +110,25 @@ impl RabbitMqRequestClientConfig {
     #[must_use]
     pub fn with_connection_config(mut self, connection_config: RabbitMqConnectionConfig) -> Self {
         self.connection_config = connection_config;
+        self
+    }
+
+    /// Override the maximum accepted reply payload size in bytes (default
+    /// [`DEFAULT_MAX_PAYLOAD_BYTES`], the same bound a worker applies to the
+    /// requests it consumes).
+    ///
+    /// A reply crosses the same trust boundary as a request: anyone allowed
+    /// to publish to the reply inbox controls its body. A larger reply is
+    /// counted under [`hexeract_bus::ReplyCountersSnapshot::undecodable`] and
+    /// dropped before it is copied or deserialized, so it never reaches its
+    /// call, which then ends in [`hexeract_bus::RequestError::Timeout`]. The
+    /// reply inbox rebuilt after every reconnect keeps the same bound.
+    ///
+    /// The check runs once lapin has buffered the delivery, so the broker's
+    /// own maximum message size remains the bound on memory.
+    #[must_use]
+    pub fn with_max_reply_payload_bytes(mut self, bytes: usize) -> Self {
+        self.max_reply_payload_bytes = bytes;
         self
     }
 
@@ -271,6 +292,7 @@ pub async fn connect_request_client_with_config(
         Arc::clone(&reply_inbox),
         cancel,
         config.connection_config,
+        config.max_reply_payload_bytes,
         config.metadata_limits,
         config.envelope_security,
     );
@@ -318,6 +340,7 @@ fn spawn_reply_inbox_supervisor(
     reply_inbox: Arc<Mutex<ReplyInboxState>>,
     cancel: CancellationToken,
     connection_config: RabbitMqConnectionConfig,
+    max_reply_payload_bytes: usize,
     metadata_limits: AmqpMetadataLimits,
     envelope_security: Option<Arc<InboundEnvelopeSecurity>>,
 ) -> RequestClientSupervisor {
@@ -338,16 +361,19 @@ fn spawn_reply_inbox_supervisor(
             registry,
             reply_inbox,
             cancel,
-            // `metadata_limits` and `envelope_security` are captured once and
-            // reused by every run the supervisor drives, so an inbox rebuilt
-            // after a reconnect keeps the configured bound and verification
-            // policy instead of silently falling back to the defaults.
+            DEFAULT_RETRY_BASE_DELAY,
+            // The payload bound, `metadata_limits` and `envelope_security` are
+            // captured once and reused by every run the supervisor drives, so
+            // an inbox rebuilt after a reconnect keeps the configured bounds
+            // and verification policy instead of silently falling back to the
+            // defaults.
             move |(channel, inbox), cancel| {
                 run_reply_inbox_with_limits(
                     channel,
                     inbox,
                     Arc::clone(&run_registry),
                     cancel,
+                    max_reply_payload_bytes,
                     metadata_limits,
                     required_fields,
                     envelope_security.clone(),
@@ -388,6 +414,7 @@ async fn supervise_reply_inbox<ActiveInbox, Run, RunFuture, Reconnect, Reconnect
     registry: Arc<RequestRegistry>,
     reply_inbox: Arc<Mutex<ReplyInboxState>>,
     cancel: CancellationToken,
+    retry_delay: Duration,
     mut run_once: Run,
     mut reconnect: Reconnect,
 ) where
@@ -400,6 +427,7 @@ async fn supervise_reply_inbox<ActiveInbox, Run, RunFuture, Reconnect, Reconnect
         if cancel.is_cancelled() {
             return;
         }
+        let run_started = tokio::time::Instant::now();
         let outcome = run_once(active_inbox, cancel.clone()).await;
         if cancel.is_cancelled() || outcome.is_ok() {
             return;
@@ -409,6 +437,21 @@ async fn supervise_reply_inbox<ActiveInbox, Run, RunFuture, Reconnect, Reconnect
         // it run out its timeout against a dead inbox, and refuse calls that
         // have not registered yet. The order is non-negotiable.
         on_connection_lost(&reply_inbox, &registry);
+
+        // A run that fails almost as soon as it starts (a broker that lets
+        // the inbox be declared but refuses to consume from it, for example)
+        // would otherwise send the loop straight back into a reconnect that
+        // succeeds and a run that fails again, with no delay anywhere: the
+        // reconnect policy only backs off failures of the reconnect itself.
+        // A run that lived at least one retry delay reconnects at once, so a
+        // genuine connection loss after a healthy period is not slowed down.
+        if run_started.elapsed() < retry_delay {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(retry_delay) => {}
+            }
+        }
 
         match reconnect(cancel.clone()).await {
             Some(next_inbox) => active_inbox = next_inbox,
@@ -704,6 +747,24 @@ mod tests {
     }
 
     #[test]
+    fn an_untouched_builder_yields_the_default_reply_payload_bound() {
+        assert_eq!(
+            RabbitMqRequestClientConfig::default().max_reply_payload_bytes,
+            DEFAULT_MAX_PAYLOAD_BYTES
+        );
+    }
+
+    #[test]
+    fn the_builder_carries_a_custom_reply_payload_bound_into_the_config() {
+        assert_eq!(
+            RabbitMqRequestClientConfig::default()
+                .with_max_reply_payload_bytes(4096)
+                .max_reply_payload_bytes,
+            4096
+        );
+    }
+
+    #[test]
     fn an_untouched_builder_yields_the_default_metadata_limits() {
         assert_eq!(
             RabbitMqRequestClientConfig::default().metadata_limits,
@@ -809,6 +870,7 @@ mod tests {
             Arc::new(RequestRegistry::default()),
             Arc::new(Mutex::new(ReplyInboxState::Ready("inbox-1".to_owned()))),
             cancel,
+            Duration::ZERO,
             {
                 let observed = Arc::clone(&observed);
                 move |(), _| {
@@ -976,6 +1038,7 @@ mod tests {
                     registry,
                     reply_inbox,
                     cancel,
+                    Duration::ZERO,
                     |(), _| async { Err(BusError::connection(io::Error::other("lost"), true)) },
                     move |cancel| {
                         let reconnect_started = Arc::clone(&reconnect_started);
@@ -1010,6 +1073,64 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), supervisor_finished.notified())
             .await
             .expect("supervisor must stop once cancellation reaches reconnecting");
+    }
+
+    /// A run that fails as soon as every reconnect succeeds does not spin.
+    ///
+    /// Models a broker that lets the inbox be declared but refuses
+    /// `basic_consume`: each reconnect succeeds at once and each run fails at
+    /// once. The reconnect policy only backs off failures of the reconnect
+    /// itself, so before the supervisor waited after a short-lived run this
+    /// looped with no delay at all. The reconnect closure stops the loop after
+    /// a thousand rounds, so a regression fails the count below instead of
+    /// hanging the test.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_fails_right_after_each_reconnect_waits_before_the_next() {
+        const RETRY_DELAY: Duration = Duration::from_millis(250);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let mut reconnects_left = 1_000_usize;
+
+        let supervisor = supervise_reply_inbox(
+            (),
+            Arc::new(RequestRegistry::default()),
+            Arc::new(Mutex::new(ReplyInboxState::Ready("inbox-1".to_owned()))),
+            cancel.clone(),
+            RETRY_DELAY,
+            {
+                let runs = Arc::clone(&runs);
+                move |(), _| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        Err(BusError::connection(
+                            io::Error::other("consume refused"),
+                            true,
+                        ))
+                    }
+                }
+            },
+            move |_| {
+                let another_inbox = reconnects_left > 0;
+                reconnects_left = reconnects_left.saturating_sub(1);
+                async move {
+                    tokio::task::yield_now().await;
+                    another_inbox.then_some(())
+                }
+            },
+        );
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), supervisor).await;
+
+        assert!(
+            outcome.is_err(),
+            "the supervisor must still be retrying after one second, not have burnt every reconnect"
+        );
+        let observed = runs.load(Ordering::SeqCst);
+        assert!(
+            (4..=5).contains(&observed),
+            "one second at one run per {RETRY_DELAY:?} allows four or five runs, observed {observed}"
+        );
+        cancel.cancel();
     }
 
     #[tokio::test]

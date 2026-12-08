@@ -78,13 +78,14 @@ pub async fn declare_reply_inbox(channel: &Channel) -> Result<String, BusError> 
 fn decode_delivery(
     properties: &BasicProperties,
     payload: &[u8],
+    max_payload_bytes: usize,
     metadata_limits: AmqpMetadataLimits,
     required_fields: RequiredEnvelopeFields,
 ) -> Result<BusEnvelope, BusError> {
     delivery_to_envelope(
         properties,
         payload,
-        DEFAULT_MAX_PAYLOAD_BYTES,
+        max_payload_bytes,
         metadata_limits,
         required_fields,
     )
@@ -115,6 +116,7 @@ pub async fn run_reply_inbox(
         inbox,
         registry,
         cancel,
+        DEFAULT_MAX_PAYLOAD_BYTES,
         AmqpMetadataLimits::default(),
         RequiredEnvelopeFields::default(),
         None,
@@ -122,8 +124,13 @@ pub async fn run_reply_inbox(
     .await
 }
 
-/// Consume the reply inbox under caller-selected metadata limits and
-/// verification policy.
+/// Consume the reply inbox under caller-selected payload and metadata limits
+/// and verification policy.
+///
+/// `max_payload_bytes` bounds a reply's body the way
+/// [`crate::RabbitMqWorkerBuilder::max_payload_bytes`] bounds a request's: a
+/// larger delivery is counted undecodable and dropped before it is copied or
+/// deserialized.
 ///
 /// The reply path applies exactly the same limits, through exactly the same
 /// decoder, as the normal worker: a reply inbox that accepted metadata the
@@ -142,11 +149,17 @@ pub async fn run_reply_inbox(
 /// # Errors
 ///
 /// Same contract as [`run_reply_inbox`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct limit, policy or handle the supervised run needs; \
+              a struct built for this one crate-private call site would not make the wiring clearer"
+)]
 pub(crate) async fn run_reply_inbox_with_limits(
     channel: Channel,
     inbox: String,
     registry: Arc<RequestRegistry>,
     cancel: CancellationToken,
+    max_payload_bytes: usize,
     metadata_limits: AmqpMetadataLimits,
     required_fields: RequiredEnvelopeFields,
     envelope_security: Option<Arc<InboundEnvelopeSecurity>>,
@@ -172,6 +185,7 @@ pub(crate) async fn run_reply_inbox_with_limits(
                     let decoded = decode_delivery(
                         &delivery.properties,
                         &delivery.data,
+                        max_payload_bytes,
                         metadata_limits,
                         required_fields,
                     );
@@ -315,6 +329,7 @@ mod tests {
         let envelope = decode_delivery(
             &properties,
             b"{}",
+            DEFAULT_MAX_PAYLOAD_BYTES,
             AmqpMetadataLimits::default(),
             RequiredEnvelopeFields::Lenient,
         )
@@ -331,7 +346,13 @@ mod tests {
         };
         assert!(
             matches!(
-                decode_delivery(&properties, b"{}", limits, RequiredEnvelopeFields::Lenient),
+                decode_delivery(
+                    &properties,
+                    b"{}",
+                    DEFAULT_MAX_PAYLOAD_BYTES,
+                    limits,
+                    RequiredEnvelopeFields::Lenient
+                ),
                 Err(BusError::MetadataLimitExceeded {
                     limit: hexeract_bus::MetadataLimit::HeaderCount,
                     actual: 1,
@@ -342,6 +363,41 @@ mod tests {
         );
     }
 
+    /// A reply larger than the configured bound fails decoding, so it never
+    /// reaches [`RequestRegistry::resolve`]; one exactly at the bound decodes.
+    #[test]
+    fn a_reply_over_the_configured_payload_bound_fails_before_resolution() {
+        let properties = reply_properties([(REQUEST_ID_HEADER, "request-1")]);
+        let payload = br#"{"seq":1}"#;
+
+        let at_bound = decode_delivery(
+            &properties,
+            payload,
+            payload.len(),
+            AmqpMetadataLimits::default(),
+            RequiredEnvelopeFields::Lenient,
+        );
+        assert!(
+            at_bound.is_ok(),
+            "a reply at the bound must decode, got {at_bound:?}"
+        );
+
+        let over_bound = decode_delivery(
+            &properties,
+            payload,
+            payload.len() - 1,
+            AmqpMetadataLimits::default(),
+            RequiredEnvelopeFields::Lenient,
+        );
+        assert!(
+            matches!(
+                over_bound,
+                Err(BusError::PayloadTooLarge { size, max }) if size == payload.len() && max == payload.len() - 1
+            ),
+            "a reply over the bound must fail decoding, got {over_bound:?}"
+        );
+    }
+
     #[test]
     fn the_reply_inbox_inherits_the_configured_mode() {
         let properties = reply_properties([(REQUEST_ID_HEADER, "request-1")]);
@@ -349,6 +405,7 @@ mod tests {
         let err = decode_delivery(
             &properties,
             b"{}",
+            DEFAULT_MAX_PAYLOAD_BYTES,
             AmqpMetadataLimits::default(),
             RequiredEnvelopeFields::Strict,
         )
