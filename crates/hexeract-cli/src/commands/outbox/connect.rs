@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use rustls::ClientConfig;
 use rustls::RootCertStore;
+use rustls::crypto::CryptoProvider;
 use tokio_postgres::Config;
 use tokio_postgres::NoTls;
 use tokio_postgres::config::SslMode;
@@ -29,10 +30,10 @@ use crate::error::CliError;
 /// falling back to a cleartext session, which is the downgrade a
 /// network-position attacker could otherwise force unnoticed.
 ///
-/// The TLS stack is `rustls` with the `ring` crypto provider, matching
-/// the workspace `sqlx` configuration (`tls-rustls-ring`) so the CLI
-/// binary carries a single TLS implementation rather than pulling in
-/// `native-tls`/OpenSSL alongside it. Server certificates are validated
+/// The TLS stack is `rustls` with the `aws-lc-rs` crypto provider, which
+/// negotiates the hybrid post-quantum `X25519MLKEM768` key exchange when
+/// the server supports it. The CLI binary carries no `native-tls`/OpenSSL.
+/// Server certificates are validated
 /// against the operating system trust store loaded via
 /// [`rustls_native_certs`], which honors internal and enterprise CAs;
 /// certificate-chain and hostname verification are `rustls`'s default
@@ -75,7 +76,7 @@ pub(crate) async fn connect(conn: &ConnString) -> Result<tokio_postgres::Client,
 
 /// Build the `rustls` [`ClientConfig`] used for `sslmode != disable`.
 ///
-/// Pins the `ring` crypto provider explicitly through
+/// Pins the `aws-lc-rs` crypto provider explicitly through
 /// [`ClientConfig::builder_with_provider`] rather than relying on a
 /// process-level default provider: with two providers reachable in the
 /// dependency graph, `rustls` refuses to guess and a builder that omits
@@ -85,13 +86,21 @@ pub(crate) async fn connect(conn: &ConnString) -> Result<tokio_postgres::Client,
 /// verification.
 fn build_tls_config() -> Result<ClientConfig, CliError> {
     let root_store = load_root_store()?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let config = ClientConfig::builder_with_provider(Arc::new(tls_crypto_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|_err| tls_config_error())?
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(config)
+}
+
+/// Cryptographic provider backing the PostgreSQL TLS client.
+///
+/// `aws-lc-rs` is used because its default provider offers the hybrid
+/// post-quantum `X25519MLKEM768` key exchange, which the `ring` provider
+/// does not.
+fn tls_crypto_provider() -> CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Load the operating system trust store into a [`RootCertStore`].
@@ -142,11 +151,26 @@ where
 mod tests {
     use std::str::FromStr as _;
 
+    use rustls::NamedGroup;
     use tokio_postgres::Config;
     use tokio_postgres::config::SslMode;
 
     use super::build_tls_config;
     use super::load_root_store;
+    use super::tls_crypto_provider;
+
+    #[test]
+    fn tls_provider_offers_hybrid_post_quantum_key_exchange() {
+        let provider = tls_crypto_provider();
+        let offers_hybrid_group = provider
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == NamedGroup::X25519MLKEM768);
+        assert!(
+            offers_hybrid_group,
+            "the outbox TLS provider must offer the X25519MLKEM768 key exchange group"
+        );
+    }
 
     #[test]
     fn os_trust_store_yields_a_non_empty_root_store() {
@@ -159,8 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn tls_config_builds_with_the_ring_provider() {
-        // Exercises the explicit `ring` provider wiring: a builder that
+    fn tls_config_builds_with_the_explicit_provider() {
+        // Exercises the explicit `aws-lc-rs` provider wiring: a builder that
         // relied on a process-level default provider would panic here
         // ("no process-level CryptoProvider available") rather than return.
         build_tls_config().expect("TLS client config must build from the OS trust store");
