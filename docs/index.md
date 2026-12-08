@@ -6,6 +6,7 @@ Hexeract is a six-dimension Rust messaging framework: **Mediator**, **Bus**, **O
 
 | If you want to | Read |
 | --- | --- |
+| Clone, build and test the repository as a contributor | [Getting started](getting-started.md) |
 | Dispatch commands, queries and notifications in process | [Mediator quick start](getting-started/mediator-quick-start.md) |
 | Persist outgoing events transactionally with PostgreSQL, MySQL or SQLite | [Outbox quick start](getting-started/outbox-quick-start.md) |
 | Publish and consume messages on RabbitMQ | [Bus quick start](getting-started/bus-quick-start.md) |
@@ -99,6 +100,7 @@ How to run Hexeract services after the SDK leaves your hands.
 
 Records of the structuring decisions taken along the way.
 
+- [Mediator design decisions](design/mediator.md)
 - [Outbox MVP requirements (v0.1.0)](design/outbox-mvp-requirements.md)
 
 ## Project policies

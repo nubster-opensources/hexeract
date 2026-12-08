@@ -323,6 +323,7 @@ To stay focused, the following are explicitly out of scope:
 
 - API reference: [docs.rs](https://docs.rs/hexeract) for the published crates, and the full workspace rustdoc built on every push to `main`, published at <https://nubster-opensources.github.io/hexeract/>.
 - Guides: the [`docs/` index](docs/index.md) maps quick starts, architecture, concepts, migration and operations guides to their source files.
+- Contributors: [`docs/getting-started.md`](docs/getting-started.md) covers cloning, building and running the tests locally.
 
 ## Contributing
 
