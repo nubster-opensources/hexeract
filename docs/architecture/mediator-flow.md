@@ -67,8 +67,11 @@ Mediator::publish::<N>(notification)
   │     ├─> build HandlerContext with the shared correlation_id
   │     ├─> wrap handler in NotificationTerminal with payload = Arc::clone(&shared)
   │     ├─> Next::new(middlewares.clone(), terminal)
-  │     └─> async move { next.run(&envelope, &ctx).await
-  │             .map_err(|error| NotificationFailure { handler, error }) }
+  │     └─> async move { next.run(&envelope, &ctx).catch_unwind().await
+  │             Ok(Ok(_))    -> Ok
+  │             Ok(Err(e))   -> NotificationFailure { handler, error: e }
+  │             Err(payload) -> NotificationFailure { handler,
+  │                               error: HexeractError::handler_panicked(message) } }
   ├─> join_all(futures).await        // cooperative, single task, no spawn
   ├─> collect the Err arms into failures: Vec<NotificationFailure>
   └─> if failures.is_empty() { Ok(()) }
@@ -78,7 +81,7 @@ Mediator::publish::<N>(notification)
 Four properties fall out of this design:
 
 1. **Concurrent.** Handler futures are built up front and driven together with `join_all`, so a slow handler no longer blocks the handlers registered after it. The fan-out is cooperative and runtime-agnostic: it runs on the caller's task without spawning, so a CPU-bound handler that never `.await`s still blocks its siblings until it yields.
-2. **Fail-safe.** Sibling handlers always run, even if a predecessor returns an error. This matches the "audit + email + projection" pattern where you do not want a failing audit to prevent the email from going out.
+2. **Fail-safe.** Sibling handlers always run, even if a predecessor returns an error or panics: each dispatch, middlewares and handler alike, is wrapped in `catch_unwind`, and a panic is recorded as a `NotificationFailure` carrying `HexeractError::HandlerPanicked` (new in v0.7.0). The isolation does not hold under `panic = "abort"`, and `send` and `query` do not catch panics. This matches the "audit + email + projection" pattern where you do not want a failing audit to prevent the email from going out.
 3. **Structured diagnostics.** Failures are aggregated into `HexeractError::PublishFailed`, which keeps every `NotificationFailure { handler, error }` in registration order. Each entry retains the failing handler's typed error and its `source` chain, so the caller can recover an individual failure instead of parsing a flattened string. Execution is interleaved, so only this *collection* order is deterministic, not the order in which handlers observe the notification.
 4. **Causal correlation.** The shared `CorrelationId` lets traces stitch the entire fan-out back to its publish point, even though each handler also has its own `MessageId` for per-handler observability.
 

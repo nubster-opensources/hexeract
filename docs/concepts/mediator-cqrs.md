@@ -66,7 +66,7 @@ impl Notification for UserEmailChanged {}
 
 `Notification` does not require `Clone`: the mediator shares one `Arc<N>` across every registered handler, so the payload is never deep-cloned per handler. A handler that needs an owned value clones out of the `Arc`.
 
-**Fan-out fail-safe.** Handlers run concurrently and every handler runs regardless of its siblings. If one or more return an error, the mediator aggregates the typed errors into a single `HexeractError::PublishFailed`, exposing each failure as a `NotificationFailure { handler, error }` in registration order so the caller can recover an individual handler's error and its `source` chain. Its `Display` keeps the `"publish: N of M handlers failed: ..."` summary. Sibling handlers never silently lose their turn.
+**Fan-out fail-safe.** Handlers run concurrently and every handler runs regardless of its siblings. If one or more return an error, the mediator aggregates the typed errors into a single `HexeractError::PublishFailed`, exposing each failure as a `NotificationFailure { handler, error }` in registration order so the caller can recover an individual handler's error and its `source` chain. Its `Display` keeps the `"publish: N of M handlers failed: ..."` summary. Sibling handlers never silently lose their turn. That includes a handler that panics: the panic is caught and reported as a `NotificationFailure` carrying `HexeractError::HandlerPanicked`, and the siblings still run (since v0.7.0; it does not hold under `panic = "abort"`). Commands and queries do not catch panics.
 
 **Zero handlers is a no-op.** Publishing a notification with no registered subscriber returns `Ok(())`. This is intentional: an audit hook removed in development should not break the publishing code path.
 

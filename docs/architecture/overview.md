@@ -28,9 +28,9 @@ graph TD
     bus --> core
     rmq --> bus
     scheduler --> outbox
-    scheduler --> core
-    scheduler --> bus
-    scheduler --> mediator
+    scheduler -.-> core
+    scheduler -.-> bus
+    scheduler -.-> mediator
     schedsql --> scheduler
     schedsql --> sql
     cli --> outbox
@@ -39,15 +39,22 @@ graph TD
     cli --> rmq
     cli --> scheduler
     cli --> schedsql
+    facade --> core
     facade --> outbox
+    facade --> sql
     facade --> bus
+    facade --> rmq
     facade --> mediator
     facade --> middleware
     facade --> macros
+    facade --> scheduler
+    facade --> schedsql
     mediator --> core
     middleware --> core
     macros --> core
 ```
+
+Solid arrows are required dependencies. Dotted arrows are optional ones the `hexeract-scheduler` crate enables through its `bus`, `mediator` and `outbox` features. The `hexeract` facade pulls each crate in only when its own Cargo feature is on (`bus`, `bus-rabbitmq`, `outbox-sql-*`, `scheduler`, `scheduler-sql-*`, ...).
 
 ## Crate roles
 
@@ -56,13 +63,13 @@ graph TD
 | `hexeract-core` | Cross-cutting primitives: `MessageId`, `CorrelationId`, `HandlerContext`, middleware traits. | Stable |
 | `hexeract-outbox` | Outbox pattern building blocks: `Event`, `OutboxEnvelope`, `OutboxPublisher`, `OutboxStore`, `OutboxWorker`. | Stable |
 | `hexeract-outbox-sql` | PostgreSQL, MySQL and SQLite backends powered by `sqlx`, one backend per Cargo feature; canonical schema via `Dialect::schema_ddl`. | Stable |
-| `hexeract-bus` | Bus pattern building blocks: `Message`, `BusEnvelope`, `Transport`, `Handler`, topology types. | Stable |
-| `hexeract-bus-rabbitmq` | RabbitMQ backend powered by `lapin`. `RabbitMqTransport`, `RabbitMqWorker`, topology helpers. | Stable |
+| `hexeract-bus` | Bus pattern building blocks: `Message`, `BusEnvelope`, `Transport`, `Handler`, topology types, request-reply (`Request`, `RequestClient`, `RequestRegistry`, `RequestHandler`) and envelope security (`EnvelopeSigner`, `EnvelopeVerifier`, see [Envelope security](../concepts/envelope-security.md)). | Stable |
+| `hexeract-bus-rabbitmq` | RabbitMQ backend powered by `lapin`. `RabbitMqTransport`, `RabbitMqWorker`, topology helpers, `connect_request_client`, `OutboundEnvelopeSecurity` and `InboundEnvelopeSecurity`. See [RPC protocol](rpc-protocol.md) for the request-reply wire contract. | Stable |
 | `hexeract-scheduler` | Time-based dispatch: `ScheduledMessage`, `Trigger`, `SchedulerWorker`, `SchedulerControl`, sinks over `ScheduleStore`. | New in 0.6.0 |
 | `hexeract-scheduler-sql` | PostgreSQL, MySQL and SQLite schedule stores powered by `sqlx`, one backend per Cargo feature; canonical schema via the CLI. | New in 0.6.0 |
 | `hexeract-cli` | Binary `hexeract`. Subcommands `outbox patch/apply/check`, `bus declare/peek/purge` and `scheduler schema/list/inspect/dead-letter`. | Stable |
 | `hexeract-mediator` | In-process CQRS dispatch: `MediatorBuilder`, `Mediator::send/query/publish`, fan-out fail-safe semantics. | Stable |
-| `hexeract-middleware` | Built-in middlewares: `TracingMiddleware` (span + structured events), `TimeoutMiddleware` (`tokio::time::timeout`). | Stable |
+| `hexeract-middleware` | Built-in middlewares: `TracingMiddleware` (span + structured events), `TimeoutMiddleware` (fires the cancellation token, then a grace period before dropping the handler). | Stable |
 | `hexeract-macros` | `#[handler]` attribute proc-macro: generates trait impls and submits to `inventory` for `verify_handlers`. | Stable |
 | `hexeract` | Curated facade re-exporting the stable surface. | Stable |
 
@@ -79,16 +86,16 @@ graph TD
 ```text
 crates/
 ├── hexeract-core/
-│   └── src/{ids,context,command,query,envelope,middleware}.rs
+│   └── src/{ids,context,authentication,command,query,notification,envelope,error,handler,middleware,registration}.rs
 ├── hexeract-bus/
-│   └── src/{envelope,error,handler,message,topology,transport}.rs
+│   └── src/{envelope,envelope_security/,error,handler,message,topology,transport,raw_publish,rpc_protocol,request_*,replied_handler,deadline,...}.rs
 ├── hexeract-bus-rabbitmq/
-│   ├── src/{connection,pool,topology,transport,worker}.rs
-│   └── tests/integration.rs
+│   ├── src/{connection,pool,topology,transport,worker,metadata,envelope_security,request_client,reply_inbox,reply_publisher,confirm}.rs
+│   └── tests/
 ├── hexeract-outbox/
-│   └── src/{envelope,error,event,handler,publisher,worker}.rs
+│   └── src/{envelope,error,event,handler,idempotent,publisher,worker}.rs
 ├── hexeract-outbox-sql/
-│   └── src/{dialect,envelope,validate,postgres,mysql,sqlite}.rs
+│   └── src/{dialect,envelope,fence,identifier,pool,validate,postgres,mysql,sqlite}.rs
 ├── hexeract-scheduler/
 │   └── src/{schedule,trigger,target,builder,worker,control,snapshot,store,admin,sink,bus_sink,outbox_sink,mediator_sink,memory,error,lease,occurrence}.rs
 ├── hexeract-scheduler-sql/

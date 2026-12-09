@@ -75,7 +75,7 @@ The decoding step (`envelope.decode::<M>()`) lives in `TypedHandler`, so the wor
 
 | Worker | Delivery semantics | Idempotency requirement |
 | --- | --- | --- |
-| `OutboxWorker` | At-least-once; a crashed worker releases its `SELECT ... FOR UPDATE` lock and another worker picks the envelope up. | Required. Same `event_id` may invoke the handler more than once. |
+| `OutboxWorker` | At-least-once; a crashed worker leaves its claimed envelopes under a soft lease, and another worker picks them up once it expires. | Required. Same `event_id` may invoke the handler more than once. |
 | `RabbitMqWorker` | At-least-once; redeliveries on failure, and broker reconnects can replay messages. | Required. Same `message_id` may invoke the handler more than once. |
 
 Idempotency is not optional. The recommended pattern is to write the side effect plus a `processed_message_id` row in the same database transaction, then short-circuit on the second delivery when the `processed_message_id` is already present.

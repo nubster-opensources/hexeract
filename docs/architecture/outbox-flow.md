@@ -11,7 +11,7 @@ This document explains how the Hexeract Outbox is structured, what guarantees it
 | `OutboxError` | `hexeract-outbox` | Unified error type with variants for `Serialization`, `Database`, `MissingHandler`, `TypeMismatch`, `PoolTimeout`, `DispatchTimeout` and `Internal`. (`MaxRetries` exists in the enum but is reserved and not constructed by the current worker.) |
 | `Handler<E>` | `hexeract-outbox` | Asynchronous handler dispatched for each event of type `E`. Returns `Result<(), Self::Error>` where `Self::Error: Into<OutboxError>`. |
 | `OutboxPublisher` | `hexeract-outbox` | Backend-agnostic trait for inserting events into the outbox storage. The associated `Tx<'tx>` GAT lets backends expose lifetime-bound transaction handles. |
-| `OutboxStore` | `hexeract-outbox` | Backend-agnostic trait for the storage operations the worker needs: `acquire`, `begin`, `poll`, `mark_delivered`, `mark_failed`, `commit`. |
+| `OutboxStore` | `hexeract-outbox` | Backend-agnostic trait for the storage operations the worker needs: `acquire`, `begin`, `poll`, `claim`, `mark_delivered`, `mark_failed`, `mark_dead_lettered`, `commit`. |
 | `ErasedHandler` + `TypedHandler<E, H>` | `hexeract-outbox` | Adapter pair that lifts a typed `Handler<E>` into a dyn-safe handler the worker keys by `event_type` at runtime. |
 | `OutboxWorker<S>` | `hexeract-outbox` | Generic worker that polls the store and dispatches envelopes to handlers. `run(cancel)` returns a boxed `Send` future the caller spawns. |
 | `PgOutboxPublisher` | `hexeract-outbox-sql` | PostgreSQL implementation of `OutboxPublisher` backed by `sqlx::PgPool`. MySQL and SQLite ship the same surface (`MySqlOutboxPublisher`, `SqliteOutboxPublisher`). |
@@ -39,7 +39,7 @@ sequenceDiagram
     Note over App,DB: If the business tx rolls back<br/>the outbox row is gone too
 ```
 
-### Worker side: poll, dispatch, mark delivered or failed
+### Worker side: claim, dispatch, settle
 
 ```mermaid
 sequenceDiagram
@@ -50,27 +50,38 @@ sequenceDiagram
     participant Handler as Handler<E>
 
     loop Every poll_interval
+        Note over Worker,DB: Phase 1: claim (short transaction, no handler I/O)
         Worker->>Store: acquire() + begin()
         Store->>DB: BEGIN
         Worker->>Store: poll(batch_size, max_attempts)
         Store->>DB: SELECT ... WHERE delivered_at IS NULL<br/>AND attempts < max_attempts<br/>AND (next_retry_at IS NULL OR next_retry_at <= NOW())<br/>FOR UPDATE SKIP LOCKED<br/>LIMIT batch_size
         DB-->>Store: Vec<OutboxEnvelope>
-        loop For each envelope
-            Worker->>Handler: handle(decoded, ctx)
+        Worker->>Store: claim([(event_id, attempts)], lease_for)
+        Store->>DB: UPDATE ... SET attempts = attempts + 1,<br/>next_retry_at = NOW() + lease<br/>WHERE attempts = the value polled
+        Store-->>Worker: the event_ids actually claimed
+        Worker->>Store: commit()
+        Store->>DB: COMMIT (row locks released)
+        Note over Worker,DB: Phase 2: dispatch and settle, one transaction per envelope
+        loop For each claimed envelope
+            Worker->>Handler: handle(decoded, ctx), bounded by dispatch_timeout
             alt Ok
                 Handler-->>Worker: Ok(())
-                Worker->>Store: mark_delivered(event_id)
-                Store->>DB: UPDATE ... SET delivered_at = NOW()
+                Worker->>Store: mark_delivered(event_id, claimed_attempt)
+                Store->>DB: UPDATE ... SET delivered_at = NOW()<br/>WHERE attempts = claimed_attempt
             else Err
                 Handler-->>Worker: Err(_)
-                Worker->>Store: mark_failed(event_id, error, next_retry_at)
-                Store->>DB: UPDATE ... SET attempts = attempts + 1,<br/>last_error = ?, next_retry_at = NOW() + <backoff_duration>
+                Worker->>Store: mark_failed(event_id, error, retry_in, claimed_attempt)
+                Store->>DB: UPDATE ... SET last_error = ?,<br/>next_retry_at = NOW() + retry_in<br/>WHERE attempts = claimed_attempt
+                opt Retry budget exhausted
+                    Worker->>Store: mark_dead_lettered(event_id, error, claimed_attempt)
+                end
             end
+            Worker->>Store: commit()
         end
-        Worker->>Store: commit()
-        Store->>DB: COMMIT
     end
 ```
+
+The claim, not the settlement, advances `attempts` and takes the soft lease (`dispatch_timeout x batch length`, so the lease outlasts the sequential dispatch of the whole batch). Each settlement is fenced on the `claimed_attempt` its claim wrote: when a lease expired and a newer worker owns the envelope, the settlement returns `false`, the worker logs it and leaves the newer outcome untouched.
 
 ## Guarantees
 
@@ -119,4 +130,4 @@ Dead-lettering is opt-in: call `dead_letter_table("name")` on the SQL worker bui
 - **Database unreachable during `publish_in_tx`**: the call returns `OutboxError::Database`, the business transaction can be rolled back as usual.
 - **Database unreachable during a poll cycle**: the worker logs an `error` and sleeps `poll_interval` before retrying. The loop never exits on transient store errors.
 - **Handler panics**: `tokio::spawn` carries the panic to the join handle of the worker; in practice you should wrap your handler logic in `Result::Err` mapping rather than panicking. Future versions may catch handler panics as failures rather than aborting the worker.
-- **Worker crashes mid-cycle**: any envelope locked by the crashed worker is released by PostgreSQL automatically (the transaction was never committed). Another worker picks them up on the next poll.
+- **Worker crashes mid-cycle**: the claim transaction is already committed before any handler runs, so a crash during dispatch leaves the envelope under its soft lease, with its attempt already counted. Once the lease expires, any worker can claim and dispatch it again; a poison envelope therefore still reaches the dead-letter threshold instead of being redelivered forever. The handler may run more than once, so it must be idempotent.
