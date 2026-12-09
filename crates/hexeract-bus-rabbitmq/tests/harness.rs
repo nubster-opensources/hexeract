@@ -29,6 +29,7 @@ use testcontainers::CopyTargetOptions;
 use testcontainers::GenericImage;
 use testcontainers::Image;
 use testcontainers::ImageExt;
+use testcontainers::core::ExecCommand;
 use testcontainers::core::IntoContainerPort;
 use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
@@ -117,6 +118,50 @@ impl RunningBroker {
             .stop()
             .await
             .expect("rabbitmq container must stop");
+    }
+
+    /// The address the container holds on the Docker bridge network.
+    ///
+    /// Unlike [`Self::host`], which is the loopback side of a published port,
+    /// this is an address the host routes to without it being loopback, so a
+    /// test can reach a real broker through a host the plaintext policy must
+    /// refuse.
+    pub(crate) async fn bridge_ip_address(&self) -> std::net::IpAddr {
+        self.container
+            .get_bridge_ip_address()
+            .await
+            .expect("rabbitmq container must have a bridge address")
+    }
+
+    /// Run `rabbitmqctl` with `arguments` inside the container and return what
+    /// it printed on standard output.
+    ///
+    /// # Panics
+    ///
+    /// When the command cannot be run or exits with a non-zero status, naming
+    /// the arguments and the status.
+    pub(crate) async fn rabbitmqctl(&self, arguments: &[&str]) -> String {
+        let command =
+            ExecCommand::new(std::iter::once("rabbitmqctl").chain(arguments.iter().copied()));
+        let mut result = self
+            .container
+            .exec(command)
+            .await
+            .expect("rabbitmqctl must run in the container");
+        let stdout = result
+            .stdout_to_vec()
+            .await
+            .expect("rabbitmqctl output must be readable");
+        let status = result
+            .exit_code()
+            .await
+            .expect("rabbitmqctl exit status must be readable");
+        assert_eq!(
+            status,
+            Some(0),
+            "rabbitmqctl {arguments:?} must succeed, exit status {status:?}"
+        );
+        String::from_utf8_lossy(&stdout).into_owned()
     }
 
     /// Freeze the underlying container's process, simulating a network
