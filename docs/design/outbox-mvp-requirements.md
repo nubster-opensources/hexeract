@@ -1,6 +1,6 @@
 # Outbox MVP: requirements that drove v0.1.0
 
-This document captures the public requirements that shaped the Outbox MVP shipped in v0.1.0. The Outbox is the first feature of the Hexeract framework to reach a usable release because a real-world dogfooding service needed it before the rest of the framework could grow around it.
+This document captures the public requirements that shaped the Outbox MVP shipped in v0.1.0. It is a historical record and is not updated as the framework evolves: several capabilities it lists as deferred have since shipped (the bus, the scheduler, request-reply, exponential backoff and the dead-letter table), sagas now target v0.9.0, and the PostgreSQL-specific builder shown below has been superseded by `hexeract-outbox-sql`. For the current behaviour, see the [outbox flow](../architecture/outbox-flow.md) and the [reference](../reference/hexeract-outbox.md). The Outbox is the first feature of the Hexeract framework to reach a usable release because a real-world dogfooding service needed it before the rest of the framework could grow around it.
 
 The audience for this document is anyone considering Hexeract for an audit-grade event log or for atomic publication of domain events alongside business state mutations.
 

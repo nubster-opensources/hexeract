@@ -1,6 +1,6 @@
 # Worker lifecycle
 
-Hexeract ships two workers in v0.2.0: [`OutboxWorker`](../reference/hexeract-outbox.md) for the database-backed outbox and [`RabbitMqWorker`](../reference/hexeract-bus-rabbitmq.md) for the AMQP bus. They are intentionally symmetric: same fluent builder shape, same `run(cancel)` entry point, same handler dispatch via `ErasedHandler`.
+Hexeract ships three workers: [`OutboxWorker`](../reference/hexeract-outbox.md) for the database-backed outbox, [`RabbitMqWorker`](../reference/hexeract-bus-rabbitmq.md) for the AMQP bus and [`SchedulerWorker`](../reference/hexeract-scheduler.md) for due schedule occurrences. They are intentionally symmetric: same fluent builder shape, same `run(cancel)` entry point, same handler dispatch via `ErasedHandler`.
 
 ## Generic shape
 
@@ -33,7 +33,7 @@ cancel.cancel();
 join.await??;
 ```
 
-Both workers honour the `CancellationToken`: `OutboxWorker` checks between poll cycles, `RabbitMqWorker` selects on `consumer.next()` and the cancel signal. A cancelled worker drains the in-flight envelope (if any) and returns `Ok(())`.
+All three workers honour the `CancellationToken`: `OutboxWorker` and `SchedulerWorker` check between poll cycles, `RabbitMqWorker` selects on `consumer.next()` and the cancel signal. A cancelled worker drains the in-flight envelope (if any) and returns `Ok(())`.
 
 ## Outbox-specific timing
 
@@ -63,7 +63,7 @@ A non-empty poll runs back-to-back without sleeping, so a backlog drains as fast
 
 A non-empty cycle waits only `min_cycle_delay` before the next one, so a backlog drains close to as fast as the sink can absorb it. An empty or failed cycle waits the full `poll_interval` before retrying.
 
-Each cycle claims occurrences under a `lease` (default `30 s`): the window in which the claiming worker must dispatch and settle the occurrence before another worker is allowed to reclaim it. The builder only rejects a zero `lease` or a zero `dispatch_timeout`; it does not enforce a relationship between the two. Operationally, `lease` should be set with headroom above `dispatch_timeout` (enough margin to cover the settle step that follows a timed-out dispatch), so a slow sink hits its own timeout and gets retried by the same worker instead of the lease expiring first and letting a second worker claim and dispatch the same occurrence concurrently.
+Each cycle claims occurrences under a `lease` (default `300 s`): the window in which the claiming worker must dispatch and settle the occurrence before another worker is allowed to reclaim it. A claimed batch is dispatched one occurrence after the other, so the lease has to cover the whole batch: `SchedulerBuilder::build()` refuses a configuration where `lease < batch_size x dispatch_timeout` with `SchedulerError::InvalidConfiguration`, and also refuses a zero `batch_size`, `poll_interval`, `lease` or `retry_base_delay`, and a `retry_max_delay` below `retry_base_delay`. With the defaults (batch of 10, dispatch timeout of 30 s), the minimum lease is exactly 300 s; lowering `lease` therefore means lowering `batch_size` or `dispatch_timeout` with it. The invariant is what lets a slow sink hit its own timeout and be retried by the same worker instead of the lease expiring first and letting a second worker claim and dispatch the same occurrence concurrently.
 
 ## ErasedHandler and TypedHandler
 
@@ -75,7 +75,7 @@ The decoding step (`envelope.decode::<M>()`) lives in `TypedHandler`, so the wor
 
 | Worker | Delivery semantics | Idempotency requirement |
 | --- | --- | --- |
-| `OutboxWorker` | At-least-once; a crashed worker releases its `SELECT ... FOR UPDATE` lock and another worker picks the envelope up. | Required. Same `event_id` may invoke the handler more than once. |
+| `OutboxWorker` | At-least-once; a crashed worker leaves its claimed envelopes under a soft lease, and another worker picks them up once it expires. | Required. Same `event_id` may invoke the handler more than once. |
 | `RabbitMqWorker` | At-least-once; redeliveries on failure, and broker reconnects can replay messages. | Required. Same `message_id` may invoke the handler more than once. |
 
 Idempotency is not optional. The recommended pattern is to write the side effect plus a `processed_message_id` row in the same database transaction, then short-circuit on the second delivery when the `processed_message_id` is already present.
@@ -93,7 +93,7 @@ Every delivery receives a child of the worker's token as `ctx.cancellation`, so 
 
 A worker parked on a full `max_buffered` bound stops waiting for a slot as soon as the token fires and moves on to the drain.
 
-A worker that crashes (panic or unwrap) bubbles the panic to the `JoinHandle`. Wrap your handler logic in `Result::Err` mapping rather than panicking.
+A panic does not behave the same in every worker. `RabbitMqWorker` catches a panicking handler and treats it as a delivery failure (`BusError::Internal`, "handler panicked"), so it follows the retry path and the worker keeps running. `OutboxWorker` and `SchedulerWorker` do not catch it: the panic bubbles to the `JoinHandle`. In every case, prefer mapping failures to `Result::Err` rather than panicking.
 
 ## Connection loss and supervised recovery
 

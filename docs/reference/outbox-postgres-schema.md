@@ -55,9 +55,9 @@ The table name is templated. Replace `audit_outbox` with whatever name you pass 
 | `payload` | `JSONB` | NO | JSON-serialised event body. JSONB supports indexing and ad-hoc querying for ops. |
 | `subject_id` | `UUID` | YES | Optional aggregate identifier used for partial ordering. |
 | `created_at` | `TIMESTAMPTZ` | NO | Insertion timestamp. Set by the database default. |
-| `attempts` | `INTEGER` | NO | Number of dispatch attempts already consumed. Default `0`. |
+| `attempts` | `INTEGER` | NO | Number of dispatch attempts already consumed. Default `0`. The worker's claim advances it, before the handler runs, and every settlement is fenced on the value its claim wrote. |
 | `last_error` | `TEXT` | YES | Error message from the last failed dispatch. Cleared on success implicitly because the row leaves the pending set. |
-| `next_retry_at` | `TIMESTAMPTZ` | YES | Earliest instant at which the worker will retry. Set on failure to `NOW() + retry_delay`. |
+| `next_retry_at` | `TIMESTAMPTZ` | YES | Earliest instant at which the worker will pick the row up again. The claim sets it to `NOW() + lease` (the soft lease, covering the dispatch of the whole claimed batch), and a failure resets it to `NOW() + retry_in`. |
 | `delivered_at` | `TIMESTAMPTZ` | YES | Marker of successful dispatch. The worker filters on `IS NULL` to find pending rows. |
 
 ## Indexes

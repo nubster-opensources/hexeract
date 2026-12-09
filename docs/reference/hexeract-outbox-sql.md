@@ -1,6 +1,6 @@
 # `hexeract-outbox-sql` API reference
 
-Multi-database outbox backend built on `sqlx`. Implements the backend-agnostic [`OutboxPublisher`](hexeract-outbox.md) and [`OutboxStore`](hexeract-outbox.md) contracts, with one compile-time backend per Cargo feature. This is the recommended outbox backend; it supersedes the deprecated [`hexeract-outbox-postgres`](hexeract-outbox-postgres.md).
+Multi-database outbox backend built on `sqlx`. Implements the backend-agnostic [`OutboxPublisher`](hexeract-outbox.md) and [`OutboxStore`](hexeract-outbox.md) contracts, with one compile-time backend per Cargo feature. This is the recommended outbox backend; it supersedes the removed [`hexeract-outbox-postgres`](hexeract-outbox-postgres.md).
 
 The full rustdoc lives at <https://docs.rs/hexeract-outbox-sql>.
 
@@ -16,7 +16,7 @@ At least one backend feature must be enabled (a compile error fires otherwise).
 
 Through the `hexeract` umbrella, these map to the `outbox-sql-postgres`, `outbox-sql-mysql` and `outbox-sql-sqlite` features, re-exported as `hexeract::outbox_sql`.
 
-The PostgreSQL schema is byte-for-byte identical to `hexeract-outbox-postgres`, so moving from the deprecated crate requires no data migration. MySQL requires **8.0.13 or later** (the schema defaults `created_at` to the `(UTC_TIMESTAMP(6))` expression). SQLite is single-writer: several workers can share one database without dispatching an envelope twice, but they take turns on the write lock, so added workers do not add throughput. See [SQLite outbox concurrency](../concepts/sqlite-outbox-concurrency.md).
+The PostgreSQL schema is byte-for-byte identical to `hexeract-outbox-postgres`, so moving from the removed crate requires no data migration. MySQL requires **8.0.13 or later** (the schema defaults `created_at` to the `(UTC_TIMESTAMP(6))` expression). SQLite is single-writer: several workers can share one database without dispatching an envelope twice, but they take turns on the write lock, so added workers do not add throughput. See [SQLite outbox concurrency](../concepts/sqlite-outbox-concurrency.md).
 
 ## Public surface
 
@@ -36,6 +36,7 @@ The three backends expose the same surface; the items below use the PostgreSQL n
 | Item | Role |
 | --- | --- |
 | `ensure_schema(pool, table_name)` | Apply the rendered schema to the target database. Lives in each backend module (`postgres::ensure_schema`, etc.). POC / dev only; strict table-name validation. |
+| `ensure_dead_letter_schema(pool, table_name)` | Apply the `{table}_dead_letter` companion schema, same conditions as `ensure_schema`. |
 | `DEFAULT_TABLE_NAME = "audit_outbox"` | Default table name when a builder does not override it. |
 
 Production deployments should run their own migration tooling against `Dialect::schema_ddl` rather than applying DDL from the running service.

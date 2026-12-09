@@ -47,6 +47,8 @@ hexeract outbox check --conn "$DATABASE_URL" --table audit_outbox
 
 The bus subcommands accept `--conn AMQP_URL` or the `HEXERACT_BUS_URL` environment variable. Connection strings passed via `--conn` are never echoed back: parsed arguments and connection errors always render `<redacted>` or a host-only form, never the raw credential-bearing string.
 
+**Transport policy.** Since v0.7.0 an `amqp://` URI to a host outside loopback is refused, because the AMQP handshake would send the broker password in cleartext. Use `amqps://`. For a broker that has no TLS listener yet, `bus declare`, `bus peek` and `bus purge` all accept `--insecure-plaintext`, which lifts the refusal for that one invocation. It must be passed every time, and the command prints a warning on stderr (`Warning: --insecure-plaintext is set: ...`) whenever it is set.
+
 ### `bus declare`
 
 Apply a topology described in TOML.
@@ -106,7 +108,7 @@ Drop every message from a queue. Gated by the `--yes-i-know` safety flag, mirror
 hexeract bus purge --queue orders.received --yes-i-know
 ```
 
-Output: `purged <N> message(s) from <name>`.
+Output: ``purged <N> message(s) from `<name>` `` (the queue name is printed between backticks).
 
 Without `--yes-i-know`, the command refuses to purge with a non-zero exit, printing `Refusing to purge without --yes-i-know.` and a reminder that purging is irreversible, before opening any connection.
 
@@ -171,7 +173,8 @@ hexeract scheduler dead-letter replay <SCHEDULE_ID> --conn "$DATABASE_URL"
 | Variable | Purpose |
 | --- | --- |
 | `HEXERACT_BUS_URL` | Default value for `--conn` on every `bus` subcommand |
-| `DATABASE_URL` | Default value for `--conn` on every `scheduler` admin subcommand (`list`, `inspect`, `dead-letter`) |
+| `DATABASE_URL` | Default value for `--conn` on every `scheduler` admin subcommand (`list`, `inspect`, `dead-letter`) and on `outbox apply` and `outbox check` |
+| `HEXERACT_OUTBOX_TABLE` | Default value for `--table` on `outbox patch`, `outbox apply` and `outbox check` (default `audit_outbox`) |
 | `HEXERACT_SCHEDULER_TABLE` | Default value for `--table` on every `scheduler` subcommand |
 | `RUST_LOG` | Standard `tracing_subscriber` filter; default is `warn,hexeract_cli=info` |
 
