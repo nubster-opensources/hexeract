@@ -1,5 +1,152 @@
 # Migration v0.6 to v0.7
 
+This guide starts from the published `0.6.0`. Where the changelog lists a
+change on a surface that never shipped in a tagged release, the section says so:
+it matters only to code that tracked the development branch.
+
+## Toolchain and dependencies
+
+**MSRV 1.88 to 1.94.** The minimum supported Rust version moved from 1.88
+(`0.6.0`) to 1.94. Update `rustc` locally and in CI before bumping the
+`hexeract` dependencies, otherwise the build stops at the `rust-version` check.
+
+**`sqlx` 0.8 to 0.9.** The `hexeract-outbox-sql` and `hexeract-scheduler-sql`
+crates (and the `outbox-sql-*` and `scheduler-sql-*` features of the `hexeract` facade) take
+and expose `sqlx` types: pools, connection options, transactions. An
+application that builds those values must depend on `sqlx = "0.9"`; staying on
+0.8 makes two copies of the types coexist and the pool you pass no longer
+matches. The workspace TLS feature is `tls-rustls-ring-native-roots`
+(operating system trust store); see [Scheduler admin commands now enforce
+TLS](#scheduler-admin-commands-now-enforce-tls). Also read [MySQL with a
+password now requires TLS](#mysql-with-a-password-now-requires-tls).
+
+**`ed25519-dalek` 3.** Envelope signing is new in 0.7 and is built on
+`ed25519-dalek` 3 (`0.6.0` had no Ed25519 dependency). There is nothing to
+migrate from 0.6; an application that builds a `VerificationKey` from a
+`VerifyingKey` (`TryFrom<VerifyingKey>`, which refuses small-order and
+mixed-order keys) must use `ed25519-dalek` 3. Signatures are unchanged on the
+wire.
+
+**`lapin` 4.13.** See the IPv6 note in the next section.
+
+## Custom `OutboxStore` implementations
+
+This breaks any application that implements `OutboxStore` itself. The built-in
+PostgreSQL, MySQL and SQLite stores are already updated. Settling an envelope is
+now fenced on the attempt number its claim wrote, so a worker that lost its
+lease can no longer overwrite, or dead-letter, an envelope a newer owner holds
+or has already delivered.
+
+```rust,ignore
+// Before (0.6)
+async fn mark_delivered<'a>(
+    &self,
+    tx: &mut Self::Tx<'a>,
+    event_id: Uuid,
+) -> Result<(), OutboxError>;
+
+async fn claim<'a>(
+    &self,
+    _tx: &mut Self::Tx<'a>,
+    _event_ids: &[Uuid],
+    _lease_for: Duration,
+) -> Result<(), OutboxError>;
+
+// After (0.7)
+async fn mark_delivered<'a>(
+    &self,
+    tx: &mut Self::Tx<'a>,
+    event_id: Uuid,
+    claimed_attempt: u32,
+) -> Result<bool, OutboxError>;
+
+async fn claim<'a>(
+    &self,
+    _tx: &mut Self::Tx<'a>,
+    claims: &[(Uuid, u32)],
+    _lease_for: Duration,
+) -> Result<Vec<Uuid>, OutboxError>;
+```
+
+- `mark_delivered`, `mark_failed` and `mark_dead_lettered` take a trailing
+  `claimed_attempt: u32` (the `OutboxEnvelope::attempts + 1` that the claim
+  wrote) and return `Result<bool, OutboxError>`. `false` means no row matched
+  because the lease was lost; it is not an error.
+- `claim` receives each candidate paired with the `attempts` value it was polled
+  at, and returns the `Vec<Uuid>` it actually obtained.
+- `poll`, `acquire`, `begin` and `commit` are unchanged, and so are
+  `OutboxPublisher` and the worker's public surface.
+
+A backend that takes no lease ignores `claimed_attempt` and returns `Ok(true)`
+(the default `mark_dead_lettered` already does), and keeps the default `claim`,
+which returns every candidate. A backend that does take a lease applies each
+settlement only while the stored attempt counter still equals `claimed_attempt`
+and the envelope is not already delivered, and reports the outcome from the
+affected-row count. A caller that invokes the trait directly adds the argument
+and reads the returned boolean.
+
+The SQLite store no longer requires a single worker per database: its claim is
+conditional on the polled `attempts` value, so the "one worker per SQLite
+database" rule is lifted. SQLite remains single-writer.
+
+## `HandlerContext` is `#[non_exhaustive]`
+
+`HandlerContext` gained an `authentication` field (what the handler learns about
+the publisher of the message), so a struct literal built outside `hexeract-core`
+no longer compiles. This mostly affects unit tests that fabricate a context.
+
+```rust,ignore
+// Before (0.6)
+let ctx = HandlerContext {
+    message_id,
+    correlation_id,
+    cancellation: CancellationToken::new(),
+    span: tracing::Span::none(),
+};
+
+// After (0.7)
+let ctx = HandlerContext::new(message_id, correlation_id)
+    .with_cancellation(CancellationToken::new())
+    .with_span(tracing::Span::none());
+```
+
+`with_authentication(PublisherAuthentication)` sets the new field, which
+`HandlerContext::new` defaults to `NotEnforced`. An exhaustive destructuring
+pattern needs a trailing `..`.
+
+## Retry counting header
+
+The RabbitMQ worker now counts retries with a header it owns,
+`x-hexeract-retry-attempt` (`worker::RETRY_ATTEMPT_HEADER`), read back as the
+larger of that header and the broker `x-death` count. RabbitMQ 4.x no longer
+interprets an `x-death` header a client republishes, so without this a handler
+that always failed was retried without end. A message replayed from a
+dead-letter queue keeps the header; remove it to give the message a fresh retry
+budget. No queue changes its arguments or type.
+
+## New in 0.7: request and reply
+
+Request and reply over the bus (`Request`, `RequestClient`, `RequestHandler`,
+`connect_request_client`, `register_request_handler`) is new in 0.7 and absent
+from `0.6.0`, so there is nothing to migrate. Read
+[Request and reply](../concepts/request-reply.md) and, for the trust model,
+[Security and trust boundaries](../concepts/request-reply.md#security-and-trust-boundaries).
+
+One rule is worth knowing before the first deployment: **the deadline is
+mandatory.** Every request carries an `x-hexeract-deadline` header, and a
+responder refuses one without it (a `Malformed` error reply, handler never run).
+The longest deadline a responder accepts is `MAX_DEADLINE_HORIZON` (1 hour):
+
+- a per-call timeout above it fails with `RequestError::TimeoutBeyondHorizon`,
+  before anything is registered or published;
+- `connect_request_client` refuses a `default_timeout` above it at connection
+  time with a permanent `BusError::Connection`, before any socket opens;
+- a request without a valid `x-hexeract-request-id` is dropped without running
+  the handler and without any reply.
+
+Keep caller and responder clocks synchronized (NTP) within one second: the
+deadline travels as a wall-clock instant.
+
 ## RabbitMQ plaintext transport
 
 RabbitMQ connections now require `amqps://` outside local development. Plain
