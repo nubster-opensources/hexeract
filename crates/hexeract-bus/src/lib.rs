@@ -21,7 +21,8 @@
 //! stays on the responder side. The wire contract between the two sides
 //! ([`REPLY_STATUS_HEADER`], [`REPLY_STATUS_OK`], [`REPLY_STATUS_ERROR`],
 //! [`REPLY_ERROR_MESSAGE_TYPE`], [`RemoteErrorPayload`]) is documented in
-//! full in `docs/architecture/rpc-protocol.md` in the workspace.
+//! full in the [RPC protocol](https://github.com/nubster-opensources/hexeract/blob/main/docs/architecture/rpc-protocol.md)
+//! reference.
 //!
 //! It also ships end-to-end envelope authentication: [`EnvelopeSigner`] binds
 //! a deterministic canonical representation of an envelope to its

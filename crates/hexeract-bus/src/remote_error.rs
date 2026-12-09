@@ -17,7 +17,9 @@ pub enum RemoteErrorType {
     /// The responder failed while handling the request.
     Internal,
     /// The request could not be decoded, its payload was rejected, or its
-    /// envelope failed signature verification.
+    /// deadline was missing, unreadable or beyond the accepted horizon. A
+    /// request whose envelope fails signature verification gets no reply at
+    /// all: the responder quarantines it before any handler runs.
     Malformed,
     /// A connection or transport failure occurred, or the request could
     /// not be routed to any queue.

@@ -34,8 +34,10 @@ jobs:
           key: bump
 
       - name: Install cargo-release
-        # Pinned to the release line this workflow was validated with
-        # (Rust 1.94 MSRV). cargo-release 1.1+ requires Rust 1.91+.
+        # Pinned to the 0.25 release line this workflow was validated with,
+        # for reproducibility. The MSRV (Rust 1.94) would also allow
+        # cargo-release 1.x; moving to it is a deliberate change to validate
+        # on its own, not a requirement of the toolchain.
         run: cargo install --locked cargo-release@0.25.20
 
       - name: Configure git identity

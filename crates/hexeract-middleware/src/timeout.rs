@@ -42,8 +42,10 @@ pub struct TimeoutMiddleware {
 
 impl TimeoutMiddleware {
     /// Builds a middleware that aborts dispatches taking longer than
-    /// `duration`. A [`Duration::ZERO`] polls the inner future once and
-    /// then returns [`HexeractError::Timeout`] if it has not completed.
+    /// `duration`. A [`Duration::ZERO`] polls the inner future once; if it
+    /// has not completed, the timeout fires at once: the context is
+    /// cancelled, the grace period runs, and the result is
+    /// [`HexeractError::Timeout`].
     #[must_use]
     pub fn new(duration: Duration) -> Self {
         Self {

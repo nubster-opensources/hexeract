@@ -5,7 +5,11 @@ All notable changes to this crate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+The workspace [CHANGELOG.md](https://github.com/nubster-opensources/hexeract/blob/main/CHANGELOG.md) is the complete history of every release, including the changes to this crate that are not repeated here (configurable TLS, the plaintext transport refusal, envelope security on the transport, `ReplyUndeliverable`, the RabbitMQ 4.4.1 test baseline and more). This file keeps the entries specific to this crate.
+
 ## [Unreleased]
+
+## [0.7.0] - 2026-12-09
 
 ### Added
 
@@ -25,14 +29,14 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
   value and `DEFAULT_MAX_METADATA_BYTES` (32 KiB) across all keys and values.
   Every dimension is a byte length, input sitting exactly on a limit is
   accepted, a one-byte overflow is rejected, and zero is a valid deny-all
-  value. Configure it with `RabbitMqTransport::with_metadata_limits`,
+  value. Configure it with `RabbitMqTransportConfig::with_metadata_limits`,
   `RabbitMqWorkerBuilder::metadata_limits` or
-  `RabbitMqRequestClientConfigBuilder::metadata_limits`; the request-client
+  `RabbitMqRequestClientConfig::with_metadata_limits`; the request-client
   setting reaches the publisher and every reply inbox the supervisor rebuilds
   after a reconnect. (#448)
-- `RabbitMqRequestClientConfigBuilder::outbound_envelope_security`, signing
+- `RabbitMqRequestClientConfig::with_outbound_envelope_security`, signing
   every request the client publishes: the outbound counterpart of
-  `envelope_security`, which only verifies the replies that come back. The
+  `with_envelope_security`, which only verifies the replies that come back. The
   value reaches the publisher transport `connect_request_client_with_config`
   builds internally, so a client signs its requests without giving up the
   supervised reply inbox that reconnects and re-declares a fresh inbox after

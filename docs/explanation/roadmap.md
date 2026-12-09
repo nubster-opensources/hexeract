@@ -48,7 +48,7 @@ These boundaries are deliberate and non-negotiable. If a feature request crosses
 - Worker poll loop using `SELECT ... FOR UPDATE SKIP LOCKED` for safe multi-worker concurrency, basic retry with `attempts`, `last_error`, `next_retry_at` and a fixed `retry_delay`.
 - Publishing via `publish_in_tx(&mut tx, &event) -> Result<Uuid, OutboxError>` mints a UUIDv7 internally and returns it for traceability.
 - Tracing instrumentation that never logs payload bytes.
-- End-to-end runnable example against two PostgreSQL containers (`02_outbox_two_databases`).
+- End-to-end runnable example against two PostgreSQL containers (`02_outbox_two_databases`, since renamed `02_outbox_transactional`).
 - Criterion benchmark of `publish_in_tx` against a real PostgreSQL container.
 - Full release infrastructure: CHANGELOG, SEMVER and MSRV policies, SECURITY policy, Code of Conduct, repository templates, dependabot, release and docs workflows, integration tests workflow.
 
