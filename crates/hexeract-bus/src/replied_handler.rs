@@ -99,11 +99,11 @@ where
     /// Read and judge the inbound deadline header, once `reply_to` and
     /// `request_id` are already known good.
     ///
-    /// Returns [`ControlFlow::Continue`] with the anchored deadline (or
-    /// `None` when the caller set none) to let dispatch proceed, and
-    /// [`ControlFlow::Break`] once this guard has already stopped the
-    /// request: silently for an elapsed deadline, or after publishing a
-    /// categorized error reply for an unreadable or out-of-range one. See
+    /// Returns [`ControlFlow::Continue`] with the anchored deadline to let
+    /// dispatch proceed, and [`ControlFlow::Break`] once this guard has
+    /// already stopped the request: silently for an elapsed deadline, or
+    /// after publishing a categorized error reply for a missing,
+    /// unreadable or out-of-range one. See
     /// [`RepliedHandler::handle`] for why this guard runs where it does.
     async fn judge_deadline(
         &self,
@@ -111,10 +111,9 @@ where
         reply_to: &ReplyDestination,
         correlation_id: uuid::Uuid,
         request_id: RequestId,
-    ) -> Result<ControlFlow<(), Option<LocalDeadline>>, BusError> {
+    ) -> Result<ControlFlow<(), LocalDeadline>, BusError> {
         match read_deadline(envelope, SystemTime::now()) {
-            DeadlineReading::Absent => Ok(ControlFlow::Continue(None)),
-            DeadlineReading::Live(deadline) => Ok(ControlFlow::Continue(Some(deadline))),
+            DeadlineReading::Live(deadline) => Ok(ControlFlow::Continue(deadline)),
             DeadlineReading::Expired => {
                 self.counters.count_expired_deadline();
                 tracing::warn!(
@@ -350,11 +349,11 @@ where
     ///    known to be pointless spends the exact resource the deadline
     ///    exists to protect. An elapsed deadline is dropped silently, like
     ///    guards 1 and 2, since its caller has already failed locally; an
-    ///    unreadable or out-of-range one is answered with
+    ///    missing, unreadable or out-of-range one is answered with
     ///    [`RemoteErrorType::Malformed`], like guard 5, not with the
     ///    `Unsupported` category guard 3 uses: it is a defect in this one
-    ///    request's deadline, caller-fixable by correcting a clock or
-    ///    shortening a timeout, not in the peer's protocol version, which
+    ///    request's deadline, caller-fixable by sending one, correcting a
+    ///    clock or shortening a timeout, not in the peer's protocol version, which
     ///    only an upgrade can fix. Sharing a category with guard 3 would
     ///    make that distinction unrecoverable from the wire, since
     ///    [`RemoteErrorPayload`] carries no free-form text.
@@ -438,10 +437,8 @@ where
             }
         };
 
-        let mut request_context = RequestContext::new(request_id, protocol_version, ctx);
-        if let Some(deadline) = deadline {
-            request_context = request_context.with_deadline(deadline);
-        }
+        let request_context =
+            RequestContext::new(request_id, protocol_version, ctx).with_deadline(deadline);
         let (reply_envelope, handled_outcome) =
             match self.handler.handle(request, &request_context).await {
                 Ok(reply) => (
@@ -453,7 +450,7 @@ where
                     ResponderOutcome::RepliedWithError,
                 ),
             };
-        if deadline.is_some_and(LocalDeadline::is_expired) {
+        if deadline.is_expired() {
             self.counters.count_reply_dropped_after_deadline();
             tracing::warn!(
                 message_type = R::MESSAGE_TYPE,
@@ -757,6 +754,10 @@ mod tests {
         env.reply_to = reply_to.map(str::to_owned);
         env.insert_protocol_header(REQUEST_ID_HEADER, RequestId::new().to_string());
         env.insert_protocol_header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION.to_string());
+        env.insert_protocol_header(
+            DEADLINE_HEADER,
+            Deadline::after(Duration::from_secs(60)).to_string(),
+        );
         env
     }
     fn ctx() -> HandlerContext {
@@ -895,6 +896,10 @@ mod tests {
         .expect("ping must serialize");
         request.insert_protocol_header(REQUEST_ID_HEADER, RequestId::new().to_string());
         request.insert_protocol_header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION.to_string());
+        request.insert_protocol_header(
+            DEADLINE_HEADER,
+            Deadline::after(Duration::from_secs(60)).to_string(),
+        );
 
         let ctx = HandlerContext::new(MessageId::new(), CorrelationId::new());
         handler
@@ -1088,6 +1093,10 @@ mod tests {
         request.payload = b"{ not json".to_vec();
         request.insert_protocol_header(REQUEST_ID_HEADER, RequestId::new().to_string());
         request.insert_protocol_header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION.to_string());
+        request.insert_protocol_header(
+            DEADLINE_HEADER,
+            Deadline::after(Duration::from_secs(60)).to_string(),
+        );
 
         let ctx = HandlerContext::new(MessageId::new(), CorrelationId::new());
         handler
@@ -1169,6 +1178,10 @@ mod tests {
         .expect("weird ping must serialize");
         request.insert_protocol_header(REQUEST_ID_HEADER, RequestId::new().to_string());
         request.insert_protocol_header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION.to_string());
+        request.insert_protocol_header(
+            DEADLINE_HEADER,
+            Deadline::after(Duration::from_secs(60)).to_string(),
+        );
 
         let ctx = HandlerContext::new(MessageId::new(), CorrelationId::new());
         handler
@@ -1717,19 +1730,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_without_a_deadline_is_served_as_before() {
+    async fn a_request_without_a_deadline_is_answered_malformed_and_never_runs_the_handler() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let publisher = Arc::new(RecordingReplyPublisher::default());
+        let counters = ResponderCounters::default();
+        let erased = RepliedHandler::with_counters(
+            RecordingHandler {
+                ran: Arc::clone(&ran),
+            },
+            Arc::clone(&publisher),
+            counters.clone(),
+        );
+        let mut request = request_envelope(Some("amq.gen-inbox"));
+        request.remove_protocol_header(DEADLINE_HEADER);
+
+        erased.handle(&request, &ctx()).await.unwrap();
+
+        assert!(!ran.load(Ordering::Relaxed), "the handler must not run");
+        let recorded = publisher.last_published().expect("an error reply");
+        assert_eq!(recorded.message_type, REPLY_ERROR_MESSAGE_TYPE);
+        let payload: RemoteErrorPayload =
+            serde_json::from_slice(&recorded.payload).expect("payload must decode");
+        assert_eq!(payload.error_type, RemoteErrorType::Malformed);
+        assert_eq!(counters.snapshot().invalid_deadline, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_a_deadline_is_refused_rather_than_served() {
         let publisher = Arc::new(RecordingReplyPublisher::default());
         let counters = ResponderCounters::default();
         let erased = RepliedHandler::with_counters(Echo, Arc::clone(&publisher), counters.clone());
+        let mut request = request_envelope(Some("amq.gen-inbox"));
+        request.remove_protocol_header(DEADLINE_HEADER);
 
-        erased
-            .handle(&request_envelope(Some("amq.gen-inbox")), &ctx())
-            .await
-            .unwrap();
+        erased.handle(&request, &ctx()).await.unwrap();
 
         let recorded = publisher.last_published().expect("a reply");
-        assert_eq!(recorded.header(REPLY_STATUS_HEADER), Some(REPLY_STATUS_OK));
+        assert_eq!(
+            recorded.header(REPLY_STATUS_HEADER),
+            Some(REPLY_STATUS_ERROR)
+        );
         assert_eq!(counters.snapshot().expired_deadline, 0);
+        assert_eq!(counters.snapshot().invalid_deadline, 1);
     }
 
     /// Pins the live path, which no other deadline test in this module

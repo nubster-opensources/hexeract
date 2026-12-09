@@ -80,7 +80,7 @@ impl<'a> RequestContext<'a> {
     }
 
     /// Time left before the caller's deadline, or `None` when no deadline
-    /// was set or it has already passed.
+    /// was set on this context or it has already passed.
     ///
     /// Recomputed on every call rather than frozen at dispatch, so a handler
     /// consulting it after thirty seconds of work sees thirty seconds less.
