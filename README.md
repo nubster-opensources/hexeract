@@ -18,29 +18,27 @@ Hexeract is sponsored by [Nubster](https://nubster.com).
 
 ⏰ **v0.6.0: durable message scheduler shipped.** This release adds the time dimension: `hexeract-scheduler` schedules a message for later (one-shot delay or recurring cron) and drives it through a polling worker with lease-based claiming, bounded backoff with jitter and dead-lettering, dispatching to the mediator, the bus or the outbox. `hexeract-scheduler-sql` persists schedules on PostgreSQL, MySQL or SQLite, and `hexeract scheduler` gives operators schema, list, inspect and dead-letter replay commands. All changes to previously published crates are additive. Mediator, middlewares, the `#[handler]` macro and Bus RabbitMQ stay stable from v0.3.0.
 
-🚧 **v0.7.0: Request/Reply in progress, not yet released.** `hexeract-bus` gains a synchronous-over-async RPC surface: the `Request` trait, `RequestClient`, the `RequestError` taxonomy and the `RequestRegistry`/`PendingReply` rendezvous, plus `RequestHandler` and `RepliedHandler` on the responder side. `hexeract-bus-rabbitmq` gains the matching exclusive reply inbox, `connect_request_client` and `register_request_handler`. The code is on `main`; the crate versions stay at 0.6.0 and the release ships once every v0.7.0 issue is closed. See the CHANGELOG's `[Unreleased]` section and [`docs/explanation/roadmap.md`](./docs/explanation/roadmap.md).
+🔐 **v0.7.0: secure Request and Reply shipped.** `hexeract-bus` gains a synchronous-over-async RPC surface over the asynchronous bus: the `Request` trait, `RequestClient`, the `RequestError` taxonomy and the `RequestRegistry`/`PendingReply` rendezvous, plus `RequestHandler` and `RepliedHandler` on the responder side. Calls carry a mandatory distributed deadline, and envelopes can be signed end to end so broker metadata is never treated as an application trust boundary. `hexeract-bus-rabbitmq` gains the matching exclusive reply inbox, `connect_request_client` and `register_request_handler`. The guarantees are audited in [#442](https://github.com/nubster-opensources/hexeract/issues/442); see the [roadmap](./docs/explanation/roadmap.md) and the CHANGELOG.
 
-| Feature | v0.1.0 | v0.2.0 | v0.3.0 | v0.4.0 | v0.5.0 | v0.6.0 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Transactional outbox (PostgreSQL) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Worker poll loop with `SKIP LOCKED` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Fluent builder API | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `hexeract outbox` CLI (`patch`, `apply`, `check`: PostgreSQL only) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Bus core (`Message`, `BusEnvelope`, `Transport`, `Handler<M>`) | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| RabbitMQ backend (`lapin` connection pool, publish, consume, retry) | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Topology types (`Exchange`, `Queue`, `Binding`, `RoutingKey`) | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `hexeract bus declare / peek / purge` CLI | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| In-process CQRS mediator (`send`, `query`, `publish`) | ⏳ | ⏳ | ✅ | ✅ | ✅ | ✅ |
-| Built-in `TracingMiddleware` and `TimeoutMiddleware` | ⏳ | ⏳ | ✅ | ✅ | ✅ | ✅ |
-| `#[handler]` attribute macro with `verify_handlers()` | ⏳ | ⏳ | ✅ | ✅ | ✅ | ✅ |
-| Multi-database outbox (`hexeract-outbox-sql`: PostgreSQL, MySQL, SQLite) | ⏳ | ⏳ | ⏳ | ✅ | ✅ | ✅ |
-| Delivery reliability (dead-letter, publisher confirms, bounded backoff, dispatch outside tx) | ⏳ | ⏳ | ⏳ | ⏳ | ✅ | ✅ |
-| Durable scheduler (delay + cron triggers, SQL backends, sinks, operator CLI) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ✅ |
-| Polyglot bus (NATS, Kafka, SQS) | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 |
-| Request and Reply (`Request`, `RequestClient`, `RequestHandler`) | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | 🚧 unreleased¹ |
-| Sagas | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later |
-
-¹ Implemented in code on `main`, pending release; not part of any tagged v0.6.0 artifact.
+| Feature | v0.1.0 | v0.2.0 | v0.3.0 | v0.4.0 | v0.5.0 | v0.6.0 | v0.7.0 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Transactional outbox (PostgreSQL) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Worker poll loop with `SKIP LOCKED` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Fluent builder API | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `hexeract outbox` CLI (`patch`, `apply`, `check`: PostgreSQL only) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Bus core (`Message`, `BusEnvelope`, `Transport`, `Handler<M>`) | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| RabbitMQ backend (`lapin` connection pool, publish, consume, retry) | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Topology types (`Exchange`, `Queue`, `Binding`, `RoutingKey`) | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `hexeract bus declare / peek / purge` CLI | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| In-process CQRS mediator (`send`, `query`, `publish`) | ⏳ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Built-in `TracingMiddleware` and `TimeoutMiddleware` | ⏳ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `#[handler]` attribute macro with `verify_handlers()` | ⏳ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Multi-database outbox (`hexeract-outbox-sql`: PostgreSQL, MySQL, SQLite) | ⏳ | ⏳ | ⏳ | ✅ | ✅ | ✅ | ✅ |
+| Delivery reliability (dead-letter, publisher confirms, bounded backoff, dispatch outside tx) | ⏳ | ⏳ | ⏳ | ⏳ | ✅ | ✅ | ✅ |
+| Durable scheduler (delay + cron triggers, SQL backends, sinks, operator CLI) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ✅ | ✅ |
+| Polyglot bus (NATS, Kafka, SQS) | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 | ⏳ v0.9.0 |
+| Request and Reply (`Request`, `RequestClient`, `RequestHandler`) | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ✅ |
+| Sagas | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later | ⏳ later |
 
 See the [CHANGELOG](./CHANGELOG.md) for the detailed history.
 
@@ -65,7 +63,7 @@ Add the umbrella crate with the `outbox-sql-postgres` feature to your `Cargo.tom
 
 ```toml
 [dependencies]
-hexeract = { version = "0.6", features = ["outbox-sql-postgres"] }
+hexeract = { version = "0.7", features = ["outbox-sql-postgres"] }
 ```
 
 > Power users who prefer a strict SemVer per crate can keep depending on `hexeract-outbox`, `hexeract-outbox-sql`, `hexeract-bus`, `hexeract-bus-rabbitmq` etc. directly.
@@ -128,7 +126,7 @@ Add the umbrella crate with the `bus-rabbitmq` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-hexeract = { version = "0.6", features = ["bus-rabbitmq"] }
+hexeract = { version = "0.7", features = ["bus-rabbitmq"] }
 ```
 
 Declare a domain message, a handler and wire a publisher plus a worker:
@@ -205,7 +203,7 @@ Add the umbrella crate with the `mediator` feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-hexeract = { version = "0.6", features = ["mediator"] }
+hexeract = { version = "0.7", features = ["mediator"] }
 ```
 
 Register a command handler and dispatch through the mediator:
@@ -247,7 +245,7 @@ Add the umbrella crate with the `scheduler-sql-postgres` feature to your `Cargo.
 
 ```toml
 [dependencies]
-hexeract = { version = "0.6", features = ["scheduler", "scheduler-bus", "scheduler-sql-postgres", "outbox", "bus-rabbitmq"] }
+hexeract = { version = "0.7", features = ["scheduler", "scheduler-bus", "scheduler-sql-postgres", "outbox", "bus-rabbitmq"] }
 ```
 
 Schedule a one-shot reminder and dispatch it onto the bus once it is due:

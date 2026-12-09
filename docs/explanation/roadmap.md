@@ -8,7 +8,7 @@
 | v0.4.0 | Outbox Multi-Database | Shipped |
 | v0.5.0 | Reliability | Shipped |
 | v0.6.0 | Scheduler | Shipped |
-| v0.7.0 | Secure Request and Reply | In progress |
+| v0.7.0 | Secure Request and Reply | Shipped |
 | v0.8.0 | Inbox and Consumer Reliability | Planned |
 | v0.9.0 | Durable Sagas | Planned |
 | v0.10.0 | External Adoption and v1.0 Readiness | Planned |
@@ -119,17 +119,17 @@ Released as v0.1.0 on crates.io. The seven shipped crates are `hexeract-core`, `
 - Automatic promotion to the dead-letter queue after exhausted retries.
 - Native integration with the Bus (publish later via a broker) and the Outbox (commit later in a business transaction).
 
-## v0.7.0: Secure Request and Reply (IN PROGRESS)
+## v0.7.0: Secure Request and Reply (DONE)
 
 **Tracking:** [Request/Reply epic #442](https://github.com/nubster-opensources/hexeract/issues/442)
 
 **Goal.** Deliver typed Request/Reply over the asynchronous bus without treating
 broker metadata as an application trust boundary.
 
-The versioned RPC v1 wire protocol is implemented on `main`: `RequestId` is
+The versioned RPC v1 wire protocol shipped in v0.7.0: `RequestId` is
 distinct from causal `correlation_id`, destinations are explicit, response
 status/version/type are validated and internal error strings do not cross the
-wire. Crate versions remain at 0.6.0 until every v0.7 release gate closes.
+wire.
 
 **Scope:**
 

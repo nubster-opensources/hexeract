@@ -10,7 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
-hexeract = { path = "../hexeract", version = "0.6", default-features = false }
+hexeract = { path = "../hexeract", version = "0.7", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true }
