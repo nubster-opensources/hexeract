@@ -16,21 +16,21 @@
 //!
 //! ```toml
 //! [dependencies]
-//! hexeract = { version = "0.6", features = ["outbox-sql-postgres"] }
+//! hexeract = { version = "0.7", features = ["outbox-sql-postgres"] }
 //! ```
 //!
 //! Bus over RabbitMQ:
 //!
 //! ```toml
 //! [dependencies]
-//! hexeract = { version = "0.6", features = ["bus-rabbitmq"] }
+//! hexeract = { version = "0.7", features = ["bus-rabbitmq"] }
 //! ```
 //!
 //! Both together:
 //!
 //! ```toml
 //! [dependencies]
-//! hexeract = { version = "0.6", features = ["outbox-sql-postgres", "bus-rabbitmq"] }
+//! hexeract = { version = "0.7", features = ["outbox-sql-postgres", "bus-rabbitmq"] }
 //! ```
 //!
 //! # Feature matrix

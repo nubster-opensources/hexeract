@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Hexeract follows the [semver policy](docs/SEMVER_POLICY.md). During the 0.x phase, only the latest minor release receives security fixes. The current supported release line is **0.6.x** (MSRV: Rust 1.94).
+Hexeract follows the [semver policy](docs/SEMVER_POLICY.md). During the 0.x phase, only the latest minor release receives security fixes. The current supported release line is **0.7.x** (MSRV: Rust 1.94).
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.6.x   | :white_check_mark: |
-| < 0.6   | :x:                |
+| 0.7.x   | :white_check_mark: |
+| < 0.7   | :x:                |
 
 The supported window will be widened once Hexeract reaches 1.0.
 

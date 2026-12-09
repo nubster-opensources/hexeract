@@ -1,6 +1,6 @@
 # Contributing to Hexeract
 
-Hexeract is currently in **alpha** (v0.6.0): Outbox, Bus, Mediator and the durable Scheduler are shipped on crates.io, with Sagas and Request/Reply still ahead on the roadmap. The repository is public on [nubster-opensources/hexeract](https://github.com/nubster-opensources/hexeract) and contributions are welcome.
+Hexeract is currently in **alpha** (v0.7.0): Outbox, Bus, Mediator, the durable Scheduler and secure Request/Reply are shipped on crates.io, with Sagas still ahead on the roadmap. The repository is public on [nubster-opensources/hexeract](https://github.com/nubster-opensources/hexeract) and contributions are welcome.
 
 ## Conventions
 

@@ -10,7 +10,7 @@ The scheduler is backend-agnostic core plus a `sqlx`-backed SQL store, one Cargo
 
 ```toml
 [dependencies]
-hexeract = { version = "0.6", features = [
+hexeract = { version = "0.7", features = [
   "scheduler",
   "scheduler-bus",
   "scheduler-sql-postgres",
@@ -19,7 +19,7 @@ hexeract = { version = "0.6", features = [
 ] }
 
 # Already in most async Rust services:
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }

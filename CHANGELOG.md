@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
-Request-reply is available in code on this branch but not yet released; see [`docs/explanation/roadmap.md`](docs/explanation/roadmap.md) for v0.7.0 status.
+## [0.7.0] - 2026-12-09
+
+Secure Request and Reply release. This cycle ships request-reply over the asynchronous bus: a typed `Request` trait, `RequestClient`, the `RequestRegistry`/`PendingReply` rendezvous and the responder-side `RequestHandler` in `hexeract-bus`, with the matching exclusive reply inbox, `connect_request_client` and `register_request_handler` in `hexeract-bus-rabbitmq`. Replies are authenticated: envelopes can be signed end to end, so the publisher identity and the intended audience are verified rather than read from broker metadata, and the first valid authenticated reply wins. Every call carries a mandatory distributed deadline, the wire protocol is versioned and bounded, and error strings never cross the wire. The guarantees are audited in [#442](https://github.com/nubster-opensources/hexeract/issues/442). The release also raises the MSRV to Rust 1.94, moves `sqlx` to 0.9 and `ed25519-dalek` to 3, and carries several breaking behaviour changes on the bus, the outbox, the scheduler stores and the CLI: read the entries below and the [v0.6 to v0.7 migration guide](docs/operations/migration-v0.6-v0.7.md) before upgrading. v0.7 does not claim global exactly-once processing; persistent duplicate and replay suppression belongs to v0.8.
 
 ### Changed
 
@@ -447,7 +449,8 @@ First public release. Ships the transactional outbox feature end to end against 
 
 This is the first published version, so no upgrade path applies.
 
-[Unreleased]: https://github.com/nubster-opensources/hexeract/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/nubster-opensources/hexeract/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/nubster-opensources/hexeract/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/nubster-opensources/hexeract/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nubster-opensources/hexeract/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/nubster-opensources/hexeract/compare/v0.3.1...v0.4.0

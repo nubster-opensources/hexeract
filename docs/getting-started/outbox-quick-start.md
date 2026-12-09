@@ -10,11 +10,11 @@ The outbox runs on PostgreSQL, MySQL or SQLite through the `sqlx`-backed `hexera
 
 ```toml
 [dependencies]
-hexeract-outbox = "0.6"
-hexeract-outbox-sql = { version = "0.6", features = ["postgres"] }
+hexeract-outbox = "0.7"
+hexeract-outbox-sql = { version = "0.7", features = ["postgres"] }
 
 # Already in most async Rust services:
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }
