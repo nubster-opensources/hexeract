@@ -23,7 +23,7 @@ The full rustdoc lives at <https://docs.rs/hexeract-bus>.
 | `BusEnvelope::header(key)` | Reads one header: a reserved key is served from the protocol collection, every other key from the application map. |
 | `BusEnvelope::restore(...)` | Backend hook to rebuild an envelope from broker properties. Its map is application metadata. |
 | `BusEnvelope::decode::<M>()` | Deserialises the payload and validates the `message_type` matches `M::MESSAGE_TYPE`. |
-| `BusError` | Non-exhaustive error enum: `Serialization`, `Transport(Box<...>)`, `Connection(Box<...>)`, `MissingHandler { message_type }`, `TypeMismatch { expected, actual }`, `InvalidTopology { reason }`, `ReservedHeaderNamespace`, `MetadataLimitExceeded { limit, actual, max }`, `InvalidMetadata { reason }`, `Internal(String)`. |
+| `BusError` | Non-exhaustive error enum: `Serialization`, `Transport(Box<...>)`, `Connection { .. }` (carries a `retryable` flag), `Unroutable { .. }` (a mandatory publish the broker returned because no queue matched the routing key), `ReplyUndeliverable { destination, reply_code, reply_text }` (a reply whose inbox no longer exists), `ShutdownDrainTimedOut { abandoned, grace }` (a worker drain that hit its grace period), `MissingHandler { message_type }`, `TypeMismatch { expected, actual }`, `PayloadTooLarge { size, max }`, `InvalidTopology { reason }`, `ReservedHeaderNamespace`, `MetadataLimitExceeded { limit, actual, max }`, `InvalidMetadata { reason }`, `EnvelopeSecurity(EnvelopeSecurityError)` (an inbound envelope failed verification, or an outbound one could not be signed), `Internal(String)`. |
 
 #### The reserved `x-hexeract-*` namespace
 
@@ -39,7 +39,9 @@ revalidates the map, so mutating the public field directly after construction
 cannot smuggle one onto the wire either.
 
 Framework protocol fields (`x-hexeract-request-id`,
-`x-hexeract-protocol-version`, `x-hexeract-reply-status`) are written through
+`x-hexeract-protocol-version`, `x-hexeract-reply-status`,
+`x-hexeract-deadline`) and the six envelope-security headers (see
+[Envelope security](#envelope-security)) are written through
 an internal API and read back with `BusEnvelope::header`. Reading a reserved
 key never returns an application value, and vice versa, so an application
 header can no longer collide with a current or future protocol field.
@@ -70,6 +72,12 @@ RabbitMQ bounds and their defaults.
 ```rust
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync + 'static {
+    async fn publish_envelope(
+        &self,
+        routing_key: &str,
+        envelope: &BusEnvelope,
+    ) -> Result<Uuid, BusError>;
+
     async fn publish<M: Message>(
         &self,
         routing_key: &str,
@@ -92,7 +100,9 @@ pub trait Transport: Send + Sync + 'static {
 }
 ```
 
-Return value is the freshly minted `message_id` (UUIDv7) of the outgoing envelope. See [correlation ID](../concepts/correlation-id.md) for picking between the three methods.
+`publish_envelope` is the only required method: it publishes a pre-built `BusEnvelope` and returns its `message_id`. The other three have default implementations that mint an envelope and delegate to it, so a custom backend implements `publish_envelope` and inherits the rest. For the three helpers, the return value is the freshly minted `message_id` (UUIDv7) of the outgoing envelope. See [correlation ID](../concepts/correlation-id.md) for picking between the three methods.
+
+`RawBusPublish` is a separate, narrower contract: `publish_raw(routing_key, message_id, message_type, payload)` publishes an already serialized message under a caller-chosen `message_id`, for producers that re-emit a message they did not originate (the scheduler is one). Pass a stable identifier when the same logical message may be republished, so consumers can deduplicate on it.
 
 ### Handler contract
 
@@ -208,9 +218,28 @@ shipped backend does not touch them.
 The wire rules behind these values are in
 [RPC protocol](../architecture/rpc-protocol.md).
 
+### Envelope security
+
+End-to-end signing and verification of envelopes, new in v0.7.0. The model, the signed fields, the headers and the failure behaviour are explained in [Envelope security](../concepts/envelope-security.md); this section lists the items, all re-exported at the crate root.
+
+| Item | Role |
+| --- | --- |
+| `Issuer`, `Audience`, `KeyId` | Validated identities (non-empty printable ASCII, at most 128 bytes). |
+| `SignatureAlgorithm` | `Ed25519`, the only algorithm. |
+| `EnvelopeSigner<S: SigningKeySource>`, `SigningContext`, `SecurityHeaders` | `sign(&envelope, &context)` returns the six security headers to publish. |
+| `EnvelopeVerifier<S: VerificationKeySource>`, `VerificationContext` | `verify(&envelope, &context)` returns `Ok(Some(VerifiedPrincipal))`, or `Ok(None)` only when the policy allows an unsigned envelope. |
+| `EnvelopeSecurityConfig`, `VerificationPolicy` | Consumer settings. `Required` is the default; `AllowInsecureUnauthenticatedEnvelopes` is the explicit opt-out. |
+| `DEFAULT_KEY_REFRESH_INTERVAL`, `MIN_KEY_REFRESH_INTERVAL` | 30 s and 1 s, the bounds on how often a verifier reloads its key source. |
+| `VerifiedPrincipal` | The identity a verification established; it cannot be built outside the crate. |
+| `VerificationKeySource`, `SigningKeySource`, `StaticKeySource` | Key source contracts and the in-memory implementation. |
+| `VerificationKey`, `SigningKeyHandle`, `InvalidVerificationKey`, `KeySourceError` | Key material and its errors. A `VerificationKey` refuses weak points on construction. |
+| `EnvelopeSecurityError`, `IdentityKind` | Rejection reasons. `BusError::EnvelopeSecurity` wraps them. |
+
+The six header names live in `hexeract_bus::envelope_security::protocol` (`SIGNATURE_HEADER`, `KEY_ID_HEADER`, `ISSUER_HEADER`, `AUDIENCE_HEADER`, `ALGORITHM_HEADER`, `DESTINATION_HEADER`) next to `CANONICAL_DOMAIN`.
+
 ### Re-exports
 
-`hexeract_bus` re-exports `BusEnvelope`, `BusError`, `Message`, `Transport`, `Handler`, `ErasedHandler`, `TypedHandler`, `BoxFuture`, the topology types `Exchange`, `ExchangeKind`, `Queue`, `Binding`, `RoutingKey`, every request-reply item listed above and the envelope-security types at the crate root.
+`hexeract_bus` re-exports `BusEnvelope`, `BusError`, `Message`, `Transport`, `Handler`, `ErasedHandler`, `TypedHandler`, `BoxFuture`, the topology types `Exchange`, `ExchangeKind`, `Queue`, `Binding`, `RoutingKey`, `RawBusPublish`, every request-reply item listed above and the envelope-security types at the crate root.
 
 ## Where to read next
 
@@ -219,3 +248,4 @@ The wire rules behind these values are in
 - [Topology concept](../concepts/topology.md)
 - [Correlation ID concept](../concepts/correlation-id.md)
 - [Request-reply concept](../concepts/request-reply.md)
+- [Envelope security concept](../concepts/envelope-security.md)

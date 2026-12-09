@@ -33,11 +33,11 @@ sequenceDiagram
     Note over DB: Both rows are atomic.<br/>If commit fails, both are gone.
 
     loop poll_interval
-        Worker->>DB: SELECT FOR UPDATE SKIP LOCKED
-        DB-->>Worker: pending envelopes
+        Worker->>DB: SELECT FOR UPDATE SKIP LOCKED, then claim (lease) and COMMIT
+        DB-->>Worker: claimed envelopes
         Worker->>Handler: handle(event, ctx)
         Handler->>Broker: perform the side effect (publish, write, ...)
-        Worker->>DB: UPDATE outbox SET delivered_at = NOW()
+        Worker->>DB: UPDATE outbox SET delivered_at = NOW() (fenced on the claim)
     end
 ```
 
@@ -49,7 +49,7 @@ sequenceDiagram
 | **Delivery** | At-least-once. Handlers must be idempotent. |
 | **Ordering per aggregate** | Optional, via `subject_id`. Events sharing a `subject_id` are polled in `event_id` order. |
 | **Multi-worker safety** | `SELECT ... FOR UPDATE SKIP LOCKED` (PostgreSQL, MySQL), together with a claim and settlements fenced on `attempts`, lets an arbitrary number of workers consume the same outbox without double-dispatching. SQLite relies on the fence alone: correct, but single-writer. |
-| **Crash recovery** | PostgreSQL and MySQL release the row lock automatically on worker crash (`SELECT ... FOR UPDATE SKIP LOCKED`); the next poll picks the envelope up. SQLite uses a soft lease that expires after its configured duration before another worker can reclaim the row. |
+| **Crash recovery** | Every backend uses the same soft lease: the worker claims a batch and commits before it calls any handler, so the row locks are held only for the claim. A worker that crashes during dispatch leaves its envelopes leased, with the attempt already counted; once the lease expires another worker claims them again. |
 
 ## What an outbox is NOT
 

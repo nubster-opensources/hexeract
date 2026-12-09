@@ -37,8 +37,11 @@ pub struct Mediator { /* ... */ }
 
 impl Mediator {
     pub async fn send<C: Command>(&self, command: C) -> Result<C::Output, HexeractError>;
+    pub async fn send_with_correlation_id<C: Command>(&self, command: C, correlation_id: CorrelationId) -> Result<C::Output, HexeractError>;
     pub async fn query<Q: Query>(&self, query: Q) -> Result<Q::Output, HexeractError>;
+    pub async fn query_with_correlation_id<Q: Query>(&self, query: Q, correlation_id: CorrelationId) -> Result<Q::Output, HexeractError>;
     pub async fn publish<N: Notification>(&self, notification: N) -> Result<(), HexeractError>;
+    pub async fn publish_with_correlation_id<N: Notification>(&self, notification: N, correlation_id: CorrelationId) -> Result<(), HexeractError>;
 }
 ```
 
@@ -48,7 +51,9 @@ impl Mediator {
 
 **`query` errors.** Same shape as `send` against the query registry.
 
-**`publish` errors.** Returns `Ok(())` if no handler is registered or the handler list is empty. Otherwise, handlers run concurrently and every handler runs regardless of its siblings; failures are aggregated into `HexeractError::PublishFailed { notification_type, total, failures }`, where each `NotificationFailure { handler, error }` retains the failing handler's typed error and `source` chain in registration order. Its `Display` renders `"publish: N of M handlers failed: ..."`.
+**`publish` errors.** Returns `Ok(())` if no handler is registered or the handler list is empty. Otherwise, handlers run concurrently and every handler runs regardless of its siblings; failures are aggregated into `HexeractError::PublishFailed { notification_type, total, failures }`, where each `NotificationFailure { handler, error }` retains the failing handler's typed error and `source` chain in registration order. Its `Display` renders `"publish: N of M handlers failed: ..."`. A notification handler that panics is isolated like any other failure: the panic is caught, the sibling handlers still run, and the failure is reported as a `NotificationFailure` carrying `HexeractError::HandlerPanicked { payload }`. Panics are caught for notification handlers only; a panicking command or query handler is not isolated by `send` or `query`.
+
+The `*_with_correlation_id` variants behave identically but dispatch under the caller-supplied `CorrelationId` instead of minting one (see [correlation ID](../concepts/correlation-id.md)).
 
 ## `MediatorBuildError`
 
