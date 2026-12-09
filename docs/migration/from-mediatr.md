@@ -8,7 +8,7 @@
 | --- | --- |
 | `IRequest<TResponse>` (write side) | `Command` with `type Output = TResponse;` |
 | `IRequest<TResponse>` (read side) | `Query` with `type Output = TResponse;` |
-| `INotification` | `Notification` (requires `Clone`) |
+| `INotification` | `Notification` (shared as `Arc<N>`, no `Clone` required) |
 | `IRequestHandler<TRequest, TResponse>` | `CommandHandler<C>` or `QueryHandler<Q>` |
 | `INotificationHandler<TNotification>` | `NotificationHandler<N>` |
 | `IMediator.Send(request)` | `mediator.send(command)` / `mediator.query(query)` |
@@ -17,7 +17,7 @@
 | Constructor injection via `IServiceProvider` | Construct your handlers manually and pass to `register_*` |
 | `services.AddMediatR()` | `MediatorBuilder::new().register_*().build()` |
 | Behavior order = registration order | Same: `with_middleware` registers outermost-first |
-| Notification fan-out runs everything, swallows errors by default | Hexeract fans out and **aggregates** failures into a single `HexeractError::Dispatch` |
+| Notification fan-out runs everything, swallows errors by default | Hexeract fans out and **aggregates** failures into a single `HexeractError::PublishFailed` |
 
 MediatR collapses Command and Query into a single `IRequest<T>` interface. Hexeract keeps them distinct, with separate registries and methods, because the CQRS triad is part of the trait surface. Functionally the two systems express the same thing.
 

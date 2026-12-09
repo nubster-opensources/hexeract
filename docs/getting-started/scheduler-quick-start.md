@@ -124,7 +124,7 @@ store.insert(&message, 5).await?;
 ## 6. Spawn the worker
 
 ```rust
-use hexeract::bus_rabbitmq::RabbitMqTransport;
+use hexeract::bus_rabbitmq::{RabbitMqTransport, RabbitMqTransportConfig};
 use hexeract::scheduler::{BusSink, SchedulerBuilder};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;

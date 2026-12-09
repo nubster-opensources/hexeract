@@ -51,6 +51,8 @@ The `elapsed_ms` measures the wall-clock time spent inside the middleware (which
 
 **Timeout before tracing.** Register `TimeoutMiddleware` first means the span never opens when the timeout fires. Your trace shows a void at the dispatch site instead of a `failed` event. Always register `TracingMiddleware` first.
 
+**Grace period (v0.7.0).** When the timeout expires, `TimeoutMiddleware` fires `ctx.cancellation`, keeps polling the handler for a grace period (1 second by default, `TimeoutMiddleware::with_grace`), then drops it. A handler that selects on `ctx.cancellation` therefore gets a chance to stop cleanly. The result is `HexeractError::Timeout` even if the handler finishes during the grace period, and `elapsed_ms` includes the grace. `with_grace(Duration::ZERO)` restores the previous drop timing, with cancellation fired first.
+
 **Short timeouts and slow startup.** `Duration::from_millis(50)` is enough to hit the timeout during a slow first dispatch (cold caches, JIT-warmed monomorphization). If you see flaky timeouts in test, raise the default and rely on the typed error to bubble up actual production timeouts.
 
 **Capturing dispatch time in metrics.** The `elapsed_ms` field is emitted as a `u64` field on the `completed` event. A `tracing` -> Prometheus bridge such as `tracing_opentelemetry` + `opentelemetry-prometheus` exports it automatically as a metric.
