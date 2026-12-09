@@ -38,6 +38,8 @@ use ed25519_dalek::SigningKey;
 use hexeract_bus::Audience;
 use hexeract_bus::BusEnvelope;
 use hexeract_bus::BusError;
+use hexeract_bus::DEADLINE_HEADER;
+use hexeract_bus::Deadline;
 use hexeract_bus::EnvelopeSecurityConfig;
 use hexeract_bus::EnvelopeSigner;
 use hexeract_bus::Handler;
@@ -1397,6 +1399,10 @@ async fn publish_signed_ping_with_unroutable_reply(
         PROTOCOL_VERSION_HEADER.to_owned(),
         PROTOCOL_VERSION.to_string(),
     );
+    let deadline = Deadline::after(Duration::from_secs(60)).to_string();
+    envelope
+        .headers
+        .insert(DEADLINE_HEADER.to_owned(), deadline.clone());
 
     let security_headers = sign_as(&envelope, queue, &audience());
 
@@ -1408,6 +1414,10 @@ async fn publish_signed_ping_with_unroutable_reply(
     fields.insert(
         ShortString::from(PROTOCOL_VERSION_HEADER),
         AMQPValue::LongString(PROTOCOL_VERSION.to_string().into()),
+    );
+    fields.insert(
+        ShortString::from(DEADLINE_HEADER),
+        AMQPValue::LongString(deadline.into()),
     );
     for (name, value) in &security_headers {
         fields.insert(ShortString::from(name), AMQPValue::LongString(value.into()));

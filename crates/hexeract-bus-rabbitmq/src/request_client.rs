@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hexeract_bus::{
-    BusError, DEFAULT_MAX_IN_FLIGHT, ReplyInboxState, RequestClient, RequestClientSupervisor,
-    RequestRegistry,
+    BusError, DEFAULT_MAX_IN_FLIGHT, MAX_DEADLINE_HORIZON, ReplyInboxState, RequestClient,
+    RequestClientSupervisor, RequestRegistry,
 };
 use lapin::Channel;
 use tokio_util::sync::CancellationToken;
@@ -206,13 +206,14 @@ impl RabbitMqRequestClientConfig {
 /// The client admits [`DEFAULT_MAX_IN_FLIGHT`] concurrent requests. Use
 /// [`connect_request_client_with_config`] to select another bound.
 ///
-/// `default_timeout` has no ceiling enforced here: a value beyond the one
-/// hour horizon a responder applies is honored locally, in full, but the
-/// published request carries no `x-hexeract-deadline` header at all, since
-/// a responder would only refuse a deadline built past that horizon. A
-/// responder therefore cannot refuse such a call early.
+/// `default_timeout` must not exceed [`MAX_DEADLINE_HORIZON`], the longest
+/// deadline a responder accepts: every request carries an
+/// `x-hexeract-deadline` header, and a responder refuses one without.
 ///
 /// # Errors
+///
+/// Returns a permanent [`BusError::Connection`], before any socket opens,
+/// when `default_timeout` exceeds [`MAX_DEADLINE_HORIZON`].
 ///
 /// Returns [`BusError::Connection`] if either the recovering publisher
 /// connection or the initial supervised inbox connection cannot be
@@ -241,6 +242,10 @@ pub async fn connect_request_client(
 ///
 /// # Errors
 ///
+/// Returns a permanent [`BusError::Connection`], before any socket opens,
+/// when `default_timeout` exceeds [`MAX_DEADLINE_HORIZON`], the longest
+/// deadline a responder accepts.
+///
 /// Returns [`BusError::Connection`] if either the recovering publisher
 /// connection or the initial supervised inbox connection cannot be
 /// established, and a permanent one, before any socket opens, when the
@@ -253,6 +258,14 @@ pub async fn connect_request_client_with_config(
     cancel: CancellationToken,
     config: RabbitMqRequestClientConfig,
 ) -> Result<RequestClient<RabbitMqTransport>, BusError> {
+    if default_timeout > MAX_DEADLINE_HORIZON {
+        return Err(BusError::connection(
+            format!(
+                "default request timeout {default_timeout:?} exceeds the deadline horizon {MAX_DEADLINE_HORIZON:?}"
+            ),
+            false,
+        ));
+    }
     let transport_config = RabbitMqTransportConfig::default()
         .with_connection_config(config.connection_config.clone())
         .with_metadata_limits(config.metadata_limits);
@@ -1435,6 +1448,30 @@ mod tests {
         assert!(
             !closed,
             "an unresponsive close must give up at its configured bound"
+        );
+    }
+
+    /// The refusal must precede the connection: a URI that never answers
+    /// proves it, since reaching the network would either fail with a
+    /// transient connection error or hang.
+    #[tokio::test]
+    async fn a_default_timeout_beyond_the_horizon_is_refused_before_any_socket_opens() {
+        let beyond = hexeract_bus::MAX_DEADLINE_HORIZON + Duration::from_secs(1);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_request_client("amqp://127.0.0.1:1", beyond, CancellationToken::new()),
+        )
+        .await;
+
+        let error = outcome
+            .expect("the refusal must come back before any connection attempt could finish")
+            .err()
+            .expect("a default timeout beyond the horizon must be refused");
+        assert_eq!(
+            error.is_retryable_connection(),
+            Some(false),
+            "the refusal must be a permanent connection error, got {error:?}"
         );
     }
 }

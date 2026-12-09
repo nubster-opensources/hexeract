@@ -16,12 +16,13 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
-/// Furthest into the future an inbound deadline is accepted.
+/// Longest deadline a responder accepts, and so the longest timeout a caller
+/// may use.
 ///
 /// The bound makes the arithmetic total, since adding an unbounded
 /// millisecond count to a [`SystemTime`] can overflow, and refuses values
 /// that carry no meaning for a request-reply call.
-const MAX_DEADLINE_HORIZON: Duration = Duration::from_secs(3600);
+pub const MAX_DEADLINE_HORIZON: Duration = Duration::from_secs(3600);
 
 /// How far past its deadline a request is still accepted, absorbing the
 /// ordinary drift between two synchronized clocks.
@@ -45,18 +46,19 @@ impl Deadline {
     /// Builds the deadline a caller reaches `timeout` from now, if a
     /// responder applying the accepted horizon would accept it.
     ///
-    /// Returns `None` when `timeout` exceeds the horizon: a header built
-    /// from it would only be refused with [`DeadlineViolation::BeyondHorizon`],
-    /// so nothing is worth publishing. This is not an error, it mirrors
-    /// [`DeadlineReading::Absent`]: the caller keeps its own, longer local
-    /// timeout, the request is published exactly as it would be without
-    /// this feature, and the responder runs the work as it always did.
-    ///
     /// The bound is inclusive, matching the check in [`Deadline::anchor`]:
-    /// a `timeout` exactly on the horizon still returns `Some`.
-    #[must_use]
-    pub fn within_horizon(timeout: Duration) -> Option<Self> {
-        (timeout <= MAX_DEADLINE_HORIZON).then(|| Self::after(timeout))
+    /// a `timeout` exactly on the horizon is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeadlineViolation::BeyondHorizon`] when `timeout` exceeds
+    /// the horizon.
+    pub fn within_horizon(timeout: Duration) -> Result<Self, DeadlineViolation> {
+        if timeout <= MAX_DEADLINE_HORIZON {
+            Ok(Self::after(timeout))
+        } else {
+            Err(DeadlineViolation::BeyondHorizon)
+        }
     }
 
     /// Builds the deadline reached `timeout` after `now`.
@@ -110,7 +112,7 @@ impl Deadline {
     /// against one anchor for its whole lifetime, never against a tolerance
     /// that would compound at each later check.
     ///
-    /// Never returns [`DeadlineReading::Absent`], which only
+    /// Never returns [`DeadlineViolation::Missing`], which only
     /// [`read_deadline`](crate::read_deadline) can produce: reaching this
     /// method already means a deadline was present on the wire.
     #[must_use]
@@ -197,20 +199,21 @@ pub enum DeadlineViolation {
     /// The deadline lies further ahead than the accepted horizon.
     #[error("deadline lies beyond the accepted horizon")]
     BeyondHorizon,
+    /// The request carries no deadline header at all.
+    #[error("request carries no deadline header")]
+    Missing,
 }
 
 /// What a responder learned from an inbound deadline header.
 ///
 /// The four cases call for three different dispositions, which is why they
-/// are not collapsed: an absent deadline is nominal, an expired one is
+/// are not collapsed: an expired one is
 /// dropped silently because its caller has already failed locally, and an
 /// invalid one is answered with a protocol error because it signals a defect
 /// in a peer that believes it speaks this protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeadlineReading {
-    /// The caller set no deadline.
-    Absent,
     /// The deadline is valid and still ahead.
     Live(LocalDeadline),
     /// The deadline is valid but already elapsed, skew tolerance included.
@@ -264,12 +267,20 @@ mod tests {
 
     #[test]
     fn a_timeout_exactly_on_the_horizon_is_still_publishable() {
-        assert!(Deadline::within_horizon(Duration::from_secs(3_600)).is_some());
+        assert!(Deadline::within_horizon(Duration::from_secs(3_600)).is_ok());
     }
 
     #[test]
     fn a_timeout_one_second_beyond_the_horizon_is_not_publishable() {
-        assert!(Deadline::within_horizon(Duration::from_secs(3_601)).is_none());
+        assert!(Deadline::within_horizon(Duration::from_secs(3_601)).is_err());
+    }
+
+    #[test]
+    fn within_horizon_refuses_a_timeout_past_the_horizon_as_beyond_horizon() {
+        assert_eq!(
+            Deadline::within_horizon(MAX_DEADLINE_HORIZON + Duration::from_millis(1)),
+            Err(DeadlineViolation::BeyondHorizon)
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -149,6 +149,7 @@ have acted*, since that decides whether a retry is safe.
 | `Transport(BusError)` | No if the reply inbox was reconnecting, otherwise possibly | The reply inbox was reconnecting (refused before publication), publication failed, or the reply channel was lost while the call was in flight. |
 | `PublicationUnknown` | Yes | The client closed after the transport accepted the request and before a reply settled it. |
 | `Timeout { elapsed, last_rejection, rejected_deliveries }` | Yes | The one end-to-end local deadline expired. `last_rejection` and `rejected_deliveries` tell a silent responder from one whose every reply was refused. |
+| `TimeoutBeyondHorizon { timeout, horizon }` | No | The call's timeout exceeds `MAX_DEADLINE_HORIZON`; refused before registration and publication. |
 | `Remote { error_type, request_id }` | Yes | The responder answered with an error reply. `error_type` is a `RemoteErrorType`; the detail stays in the responder's trace, indexed by `request_id`. |
 | `Protocol(ProtocolViolation)` | Yes, except `IdentityCollision` | `MissingHeader`, `UnsupportedVersion`, `UnexpectedReplyType`, `IdentityMismatch`, or `IdentityCollision` (raised at registration, before publication). |
 | `Decode(BusError)` | Yes | A well-formed reply whose payload does not decode into `R::Reply`. |
@@ -169,10 +170,11 @@ have acted*, since that decides whether a retry is safe.
 
 | Item | Role |
 | --- | --- |
-| `Deadline` | Absolute wall-clock deadline carried in `x-hexeract-deadline` as Unix milliseconds. `after(timeout)`, `within_horizon(timeout)` (`None` past the one-hour horizon, in which case no header is sent), `from_unix_millis`, `to_unix_millis`, `anchor(now)`. |
+| `Deadline` | Absolute wall-clock deadline carried in `x-hexeract-deadline` as Unix milliseconds. `after(timeout)`, `within_horizon(timeout)` (`Err(DeadlineViolation::BeyondHorizon)` past the one-hour horizon), `from_unix_millis`, `to_unix_millis`, `anchor(now)`. |
 | `LocalDeadline` | The same deadline anchored on the local monotonic clock: `remaining()`, `is_expired()`, `as_instant()`. |
-| `DeadlineReading` | Result of reading the header: `Absent`, `Live(LocalDeadline)`, `Expired`, `Invalid(DeadlineViolation)`. |
-| `DeadlineViolation` | `Unreadable`, `BeyondHorizon`. |
+| `DeadlineReading` | Result of reading the header: `Live(LocalDeadline)`, `Expired`, `Invalid(DeadlineViolation)`. |
+| `DeadlineViolation` | `Unreadable`, `BeyondHorizon`, `Missing` (no header at all). |
+| `MAX_DEADLINE_HORIZON` | One hour: the longest deadline a responder accepts, and so the longest timeout a caller may use. |
 | `read_deadline(envelope, now)` | Reads the deadline header of an envelope and judges it against `now`. |
 
 #### Building a backend
