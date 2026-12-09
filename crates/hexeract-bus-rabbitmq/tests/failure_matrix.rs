@@ -496,9 +496,31 @@ async fn a_request_whose_user_id_disagrees_with_its_issuer_is_rejected_on_a_real
     let broker = harness::start_rabbitmq().await;
     let queue = "failure-matrix.user-id.requests";
     let dead_letter_queue = "failure-matrix.user-id.parked";
-    let reply_queue = "failure-matrix.user-id.replies";
     declare_queue(broker.uri(), queue).await;
-    declare_queue(broker.uri(), reply_queue).await;
+    // A reply destination must be a server-named inbox, so the replies of the
+    // control request are routable. The connection stays open for the test.
+    let inbox_connection = Connection::connect(broker.uri(), ConnectionProperties::default())
+        .await
+        .expect("inbox connection must open");
+    let inbox_channel = inbox_connection
+        .create_channel()
+        .await
+        .expect("inbox channel must open");
+    let reply_queue = inbox_channel
+        .queue_declare(
+            "".into(),
+            QueueDeclareOptions {
+                exclusive: true,
+                ..QueueDeclareOptions::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .expect("server-named inbox must be declared")
+        .name()
+        .as_str()
+        .to_owned();
+    let reply_queue = reply_queue.as_str();
     add_broker_user(
         &broker,
         IMPERSONATOR_USER,
