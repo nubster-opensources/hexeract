@@ -7,15 +7,15 @@ Hexeract emits `tracing` events on every poll cycle, dispatch, retry and ack. Th
 | Event | Crate | Level | Fields | Triggered when |
 | --- | --- | --- | --- | --- |
 | `outbox handler dispatch failed` | `hexeract-outbox` | `warn` | `event_id`, `event_type`, `error` | Handler returned `Err` in a poll cycle |
-| `outbox poll cycle error` | `hexeract-outbox` | `error` | `error` | The store returned an error during the poll cycle |
+| `outbox worker poll cycle failed, sleeping before retry` | `hexeract-outbox` | `error` | `error` | The store returned an error during the poll cycle; the worker sleeps one poll interval and retries |
 | `dispatching outbox envelope` | `hexeract-outbox` | `debug` | `event_id`, `event_type` | About to invoke the handler |
-| `rabbitmq connect failed` | `hexeract-bus-rabbitmq` | `warn` | `attempt`, `error` | A connection attempt failed |
+| `rabbitmq connect failed` | `hexeract-bus-rabbitmq` | `warn` | `attempt`, `retryable`, `failure`, `uri` (credentials redacted) | A connection attempt failed |
 | `rabbitmq consumer stream error` | `hexeract-bus-rabbitmq` | `warn` | `error` | The lapin consumer stream surfaced an error |
-| `rabbitmq delivery decode failed` | `hexeract-bus-rabbitmq` | `warn` | `error` | `delivery_to_envelope` returned `Err`, delivery `basic_nack`-ed without requeue |
+| `rabbitmq delivery failed to decode before dispatch` | `hexeract-bus-rabbitmq` | `warn` | `delivery_tag`, `error`, `dead_letter`, `sanitized_metadata` | The delivery could not be decoded (or its metadata was refused) before any handler ran; it is `basic_nack`-ed without requeue, with a dead-letter copy when a routing key is configured (`dead_letter`), republished with an empty field table when `sanitized_metadata` is true |
 | `handler failed under AckMode::AckOnReceive, delivery already acked` | `hexeract-bus-rabbitmq` | `warn` | `message_type`, `error` | Handler returned `Err` under `AckMode::AckOnReceive` (delivery acked before the handler ran) |
 | `handler failed under AckMode::Unacknowledged (no_ack), message already gone` | `hexeract-bus-rabbitmq` | `warn` | `message_type`, `error` | Handler returned `Err` under `AckMode::Unacknowledged` (broker removed the message on delivery) |
 | `handler failed` | `hexeract-bus-rabbitmq` | `warn` | `message_type`, `attempt`, `max_attempts`, `error` | Handler returned `Err` in `AckMode::Manual`, before the nack/DLR decision |
-| `delivery dropped after exhausting retry budget` | `hexeract-bus-rabbitmq` | `warn` | `message_type`, `attempts` | `max_attempts` reached with no DLR configured |
+| `delivery dropped after exhausting retry budget` | `hexeract-bus-rabbitmq` | `warn` | `message_type`, `message_id`, `attempts` | `max_attempts` reached with no DLR configured |
 | `rabbitmq worker cancelled` | `hexeract-bus-rabbitmq` | `info` | `queue` | The `CancellationToken` fired and the consume loop is exiting |
 | `swept schedules whose attempt budget was exhausted by a crashed worker` | `hexeract-scheduler` | `error` | `count` | `dead_letter_exhausted` found at least one row left `Pending` with its attempt budget exhausted and no active lease, at the start of a poll cycle |
 | `scheduler claimed due occurrences` | `hexeract-scheduler` | `debug` | `claimed` | A poll cycle claimed at least one due occurrence |
