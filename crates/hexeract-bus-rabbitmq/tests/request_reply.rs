@@ -25,6 +25,7 @@ use hexeract_bus::BusEnvelope;
 use hexeract_bus::BusError;
 use hexeract_bus::DEADLINE_HEADER;
 use hexeract_bus::Deadline;
+use hexeract_bus::EnvelopeSigner;
 use hexeract_bus::Exchange;
 use hexeract_bus::ExchangeKind;
 use hexeract_bus::Issuer;
@@ -50,6 +51,7 @@ use hexeract_bus::RequestHandler;
 use hexeract_bus::RequestOptions;
 use hexeract_bus::RequestRegistry;
 use hexeract_bus::ResponderCounters;
+use hexeract_bus::SigningContext;
 use hexeract_bus::SigningKeyHandle;
 use hexeract_bus::SigningKeySource;
 use hexeract_bus::StaticKeySource;
@@ -1775,6 +1777,10 @@ async fn publish_ping_with_unroutable_reply(channel: &Channel, queue: &str, repl
         ShortString::from(PROTOCOL_VERSION_HEADER),
         AMQPValue::LongString(PROTOCOL_VERSION.to_string().into()),
     );
+    headers.insert(
+        ShortString::from(DEADLINE_HEADER),
+        AMQPValue::LongString(Deadline::after(Duration::from_secs(60)).to_string().into()),
+    );
 
     let envelope = BusEnvelope::new(Uuid::now_v7(), &Ping { seq: 1 }).expect("request encodes");
 
@@ -1972,6 +1978,85 @@ async fn counters_rest_correctly_after_a_forced_reconnect_and_a_fresh_successful
     let _ = worker_handle.await;
 }
 
+/// Publish a `Ping` to `queue` that is authentically signed but carries no
+/// `x-hexeract-deadline` header, replying to `inbox`.
+///
+/// Raw AMQP, signed with the same signer a publishing transport uses: the
+/// transport's own `publish_envelope` refuses protocol headers set from
+/// outside the crate, and the client never publishes without a deadline, so
+/// neither can produce this request.
+async fn publish_signed_ping_without_deadline(
+    channel: &Channel,
+    queue: &str,
+    inbox: &str,
+    seq: u64,
+) {
+    let mut envelope = BusEnvelope::with_reply_to(Uuid::now_v7(), inbox.to_owned(), &Ping { seq })
+        .expect("ping must serialize");
+    let request_id = Uuid::now_v7();
+    envelope
+        .headers
+        .insert(REQUEST_ID_HEADER.to_owned(), request_id.to_string());
+    envelope.headers.insert(
+        PROTOCOL_VERSION_HEADER.to_owned(),
+        PROTOCOL_VERSION.to_string(),
+    );
+
+    let signing_keys: Arc<dyn SigningKeySource> = Arc::new(
+        StaticKeySource::builder()
+            .with_signing_key(
+                KeyId::new("2026-12").expect("valid key id"),
+                SigningKeyHandle::from(SigningKey::from_bytes(&[12; 32])),
+            )
+            .build(),
+    );
+    let audience = Audience::new("tests-responder").expect("valid audience");
+    let security_headers = EnvelopeSigner::new(
+        Issuer::new("tests-caller").expect("valid issuer"),
+        signing_keys,
+    )
+    .sign(
+        &envelope,
+        &SigningContext {
+            destination: queue,
+            audience: &audience,
+        },
+    )
+    .expect("signing must succeed");
+
+    let mut fields = FieldTable::default();
+    fields.insert(
+        ShortString::from(REQUEST_ID_HEADER),
+        AMQPValue::LongString(request_id.to_string().into()),
+    );
+    fields.insert(
+        ShortString::from(PROTOCOL_VERSION_HEADER),
+        AMQPValue::LongString(PROTOCOL_VERSION.to_string().into()),
+    );
+    for (name, value) in &security_headers {
+        fields.insert(ShortString::from(name), AMQPValue::LongString(value.into()));
+    }
+    let published_at_secs = envelope
+        .published_at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after epoch")
+        .as_secs();
+
+    harness::publish_with_properties(
+        channel,
+        queue,
+        BasicProperties::default()
+            .with_type(Ping::MESSAGE_TYPE.into())
+            .with_message_id(envelope.message_id.to_string().into())
+            .with_correlation_id(envelope.correlation_id.to_string().into())
+            .with_timestamp(published_at_secs)
+            .with_reply_to(inbox.into())
+            .with_headers(fields),
+        &envelope.payload,
+    )
+    .await;
+}
+
 /// A request that is authentically signed but carries no deadline header is
 /// refused by a real responder: it gets a `Malformed` error reply, the
 /// handler never runs, and the `invalid_deadline` counter advances.
@@ -2006,36 +2091,11 @@ async fn a_signed_request_without_a_deadline_gets_a_malformed_reply_from_a_real_
     let worker_cancel = cancel.clone();
     let worker_handle = tokio::spawn(async move { worker.run(worker_cancel).await });
 
-    let signing_keys: Arc<dyn SigningKeySource> = Arc::new(
-        StaticKeySource::builder()
-            .with_signing_key(
-                KeyId::new("2026-12").expect("valid key id"),
-                SigningKeyHandle::from(SigningKey::from_bytes(&[12; 32])),
-            )
-            .build(),
-    );
-    let security = Arc::new(OutboundEnvelopeSecurity::new(
-        Issuer::new("tests-caller").expect("valid issuer"),
-        Audience::new("tests-responder").expect("valid audience"),
-        signing_keys,
-    ));
-    let signing_transport = RabbitMqTransport::new_with_config(
-        broker.uri(),
-        &RabbitMqTransportConfig::default().with_outbound_envelope_security(security),
-    )
-    .await
-    .unwrap();
-
     let probe_connection = RabbitMqConnection::connect(broker.uri()).await.unwrap();
     let probe_channel = probe_connection.create_channel().await.unwrap();
     let inbox = declare_probe_inbox(&probe_channel).await;
 
-    let mut request = ping_request(&inbox, 21);
-    request.headers.remove(DEADLINE_HEADER);
-    signing_transport
-        .publish_envelope(queue, &request)
-        .await
-        .expect("the signed request must be accepted by the broker");
+    publish_signed_ping_without_deadline(&probe_channel, queue, &inbox, 21).await;
 
     let reply = wait_for_request_on(&probe_channel, &inbox).await;
     let payload: RemoteErrorPayload =
