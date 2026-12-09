@@ -32,7 +32,7 @@ Hexeract emits `tracing` events on every poll cycle, dispatch, retry and ack. Th
 | `request with an unparsable request id header, dropping without running the handler` | `hexeract-bus` | `warn` | `message_type`, `correlation_id` | `x-hexeract-request-id` is not a UUID |
 | `request announces an unsupported protocol version, rejecting` | `hexeract-bus` | `warn` | `message_type` | Protocol version missing or unsupported; answered with `Unsupported` |
 | `request deadline already elapsed, dropping without running the handler` | `hexeract-bus` | `warn` | `message_type`, `request_id` | The caller's deadline passed before dispatch |
-| `request carries an unusable deadline, rejecting` | `hexeract-bus` | `warn` | `message_type`, `request_id`, `violation` | `x-hexeract-deadline` unreadable or beyond the one hour horizon; answered with `Malformed` |
+| `request carries an unusable deadline, rejecting` | `hexeract-bus` | `warn` | `message_type`, `request_id`, `violation` | `x-hexeract-deadline` missing, unreadable or beyond the one hour horizon; answered with `Malformed` |
 | `undecodable request, replying with an opaque category` | `hexeract-bus` | `warn` | `message_type`, `error` | The request payload did not decode; answered with `Malformed`. `error` is the generic serialization message, never the payload |
 | `request handler failed, replying with an opaque category` | `hexeract-bus` | `error` | `request_id`, `message_type`, `error_type` | The handler returned `Err`. Only the category the caller receives is logged, never the error's text: log the cause yourself in the handler if you need it |
 | `reply serialization failed, replying with an opaque category` | `hexeract-bus` | `error` | `request_id`, `message_type`, `error` | The handler's reply did not serialize; answered with `Internal` |
@@ -97,7 +97,7 @@ instrumentation of your own, only a periodic read.
 | `ResponderCountersSnapshot.invalid_request_id` | idem | Requests with an absent or unparsable `x-hexeract-request-id` |
 | `ResponderCountersSnapshot.unsupported_protocol_version` | idem | Requests announcing a missing or unsupported protocol version |
 | `ResponderCountersSnapshot.expired_deadline` | idem | Requests dropped before dispatch because the caller's deadline had already elapsed |
-| `ResponderCountersSnapshot.invalid_deadline` | idem | Requests answered with a protocol error because their `x-hexeract-deadline` was unreadable or beyond the one hour horizon |
+| `ResponderCountersSnapshot.invalid_deadline` | idem | Requests answered with a protocol error because their `x-hexeract-deadline` was missing, unreadable or beyond the one hour horizon |
 | `ResponderCountersSnapshot.reply_dropped_after_deadline` | idem | Replies not published because the deadline passed while the handler ran, the work having already been done |
 
 The caller-side snapshot comes from the client itself, through
