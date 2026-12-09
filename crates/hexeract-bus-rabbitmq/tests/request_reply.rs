@@ -24,6 +24,7 @@ use hexeract_bus::Audience;
 use hexeract_bus::BusEnvelope;
 use hexeract_bus::BusError;
 use hexeract_bus::DEADLINE_HEADER;
+use hexeract_bus::Deadline;
 use hexeract_bus::Exchange;
 use hexeract_bus::ExchangeKind;
 use hexeract_bus::Issuer;
@@ -1338,6 +1339,10 @@ async fn a_registered_responder_counts_into_the_handle_the_caller_kept() {
         PROTOCOL_VERSION_HEADER.to_owned(),
         PROTOCOL_VERSION.to_string(),
     );
+    request.headers.insert(
+        DEADLINE_HEADER.to_owned(),
+        Deadline::after(Duration::from_secs(60)).to_string(),
+    );
     publish_request_to_queue(&publisher_channel, "tests.ping", &request).await;
 
     harness::await_condition(
@@ -1393,7 +1398,7 @@ async fn declare_probe_inbox(channel: &Channel) -> String {
 }
 
 /// Publish a bare `Ping` addressed to `queue`, replying to `inbox`, carrying
-/// the request id and protocol version a responder requires before it will
+/// the request id, protocol version and deadline a responder requires before it will
 /// dispatch to a handler at all.
 fn ping_request(inbox: &str, seq: u64) -> BusEnvelope {
     let mut request = BusEnvelope::with_reply_to(Uuid::now_v7(), inbox.to_owned(), &Ping { seq })
@@ -1405,6 +1410,10 @@ fn ping_request(inbox: &str, seq: u64) -> BusEnvelope {
     request.headers.insert(
         PROTOCOL_VERSION_HEADER.to_owned(),
         PROTOCOL_VERSION.to_string(),
+    );
+    request.headers.insert(
+        DEADLINE_HEADER.to_owned(),
+        Deadline::after(Duration::from_secs(60)).to_string(),
     );
     request
 }
@@ -2021,8 +2030,10 @@ async fn a_signed_request_without_a_deadline_gets_a_malformed_reply_from_a_real_
     let probe_channel = probe_connection.create_channel().await.unwrap();
     let inbox = declare_probe_inbox(&probe_channel).await;
 
+    let mut request = ping_request(&inbox, 21);
+    request.headers.remove(DEADLINE_HEADER);
     signing_transport
-        .publish_envelope(queue, &ping_request(&inbox, 21))
+        .publish_envelope(queue, &request)
         .await
         .expect("the signed request must be accepted by the broker");
 

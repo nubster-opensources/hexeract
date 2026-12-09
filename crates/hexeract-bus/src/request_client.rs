@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::call_observation::CallObservation;
-use crate::deadline::Deadline;
+use crate::deadline::{Deadline, MAX_DEADLINE_HORIZON};
 use crate::remote_error::RemoteErrorPayload;
 use crate::reply_acceptance::ReplyExpectation;
 use crate::reply_authentication::ReplyAuthentication;
@@ -226,11 +226,11 @@ impl<T: Transport> RequestClient<T> {
     ///
     /// `default_timeout`, like a per-call override through
     /// [`RequestOptions::with_timeout`](crate::RequestOptions::with_timeout),
-    /// has no ceiling enforced here: a value beyond the one hour horizon a
-    /// responder applies is honored locally, in full, but the published
-    /// request carries no `x-hexeract-deadline` header, since a responder
-    /// would only refuse a deadline built past that horizon. A responder
-    /// therefore cannot refuse such a call early.
+    /// must not exceed [`crate::MAX_DEADLINE_HORIZON`]: this constructor
+    /// stays infallible, so a longer value is refused per call instead,
+    /// with [`RequestError::TimeoutBeyondHorizon`], before anything is
+    /// registered or published. Every published request carries its
+    /// `x-hexeract-deadline` header.
     ///
     /// [`Self::request_with`] reads `reply_inbox` only after it has
     /// registered with `registry`, never before: that order is what lets
@@ -635,18 +635,28 @@ impl<T: Transport> RequestClient<T> {
             remote_error_type = tracing::field::Empty,
         );
         let mut observation = CallObservation::start(&self.inner.counters, span.clone());
-        let result = self
-            .request_attempt(
-                request,
-                destination,
+        // The wire deadline is built before anything is registered or
+        // published: a timeout beyond the horizon is refused here, so no
+        // slot, permit or `in_flight` gauge is ever taken for it.
+        let result = match Deadline::within_horizon(timeout) {
+            Ok(wire_deadline) => {
+                self.request_attempt(
+                    request,
+                    destination,
+                    timeout,
+                    correlation_id,
+                    request_id,
+                    (deadline, wire_deadline),
+                    &mut observation,
+                )
+                .instrument(span)
+                .await
+            }
+            Err(_beyond_horizon) => Err(RequestError::TimeoutBeyondHorizon {
                 timeout,
-                correlation_id,
-                request_id,
-                deadline,
-                &mut observation,
-            )
-            .instrument(span)
-            .await;
+                horizon: MAX_DEADLINE_HORIZON,
+            }),
+        };
         observation.finish(RequestOutcome::of(&result));
         result
     }
@@ -662,7 +672,7 @@ impl<T: Transport> RequestClient<T> {
         timeout: Duration,
         correlation_id: uuid::Uuid,
         request_id: RequestId,
-        deadline: tokio::time::Instant,
+        (deadline, wire_deadline): (tokio::time::Instant, Deadline),
         observation: &mut CallObservation<'_>,
     ) -> Result<AuthenticatedReply<R::Reply>, RequestError> {
         // Registering first, and only then reading the inbox state, is
@@ -693,14 +703,9 @@ impl<T: Transport> RequestClient<T> {
             .map_err(RequestError::Encode)?;
         envelope.insert_protocol_header(REQUEST_ID_HEADER, request_id.to_string());
         envelope.insert_protocol_header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION.to_string());
-        // A timeout beyond the horizon a responder enforces would only be
-        // refused as `BeyondHorizon`; publishing no header at all restores
-        // the pre-deadline behaviour for that call instead of clamping it,
-        // which would make a responder refuse work its caller is still
-        // genuinely waiting for.
-        if let Ok(deadline) = Deadline::within_horizon(timeout) {
-            envelope.insert_protocol_header(DEADLINE_HEADER, deadline.to_string());
-        }
+        // Every request carries its deadline: a responder refuses one
+        // without, and a timeout beyond the horizon never gets here.
+        envelope.insert_protocol_header(DEADLINE_HEADER, wire_deadline.to_string());
         let publication = self.inner.publication_lifecycle.admit()?;
         match tokio::time::timeout_at(
             deadline,
@@ -1632,35 +1637,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_timeout_beyond_the_horizon_publishes_no_deadline_but_still_enforces_it_locally() {
+    async fn a_timeout_beyond_the_horizon_never_publishes_a_request_without_a_deadline() {
         let transport = Arc::new(CapturingTransport::default());
         let registry = Arc::new(RequestRegistry::default());
         let client = client(Arc::clone(&transport), Arc::clone(&registry));
-        // One second beyond `deadline::MAX_DEADLINE_HORIZON`, which is
-        // private to that module; the value is mirrored here.
         let timeout = Duration::from_secs(3_601);
 
-        let request_fut =
-            client.request_with(Ping { seq: 1 }, RequestOptions::new().with_timeout(timeout));
-        tokio::pin!(request_fut);
-        tokio::select! {
-            _ = &mut request_fut => panic!("should still be pending"),
-            () = tokio::time::sleep(Duration::from_millis(20)) => {}
-        }
-
-        let published = transport.last_published().expect("a request was published");
-        assert!(
-            published.header(DEADLINE_HEADER).is_none(),
-            "a timeout beyond the horizon must publish no deadline header at all"
-        );
-        assert!(published.header(REQUEST_ID_HEADER).is_some());
-        assert_eq!(published.header(PROTOCOL_VERSION_HEADER), Some("1"));
-
-        tokio::time::advance(timeout).await;
-        let error = request_fut
+        let error = client
+            .request_with(Ping { seq: 1 }, RequestOptions::new().with_timeout(timeout))
             .await
-            .expect_err("no reply arrived before the caller's own local timeout");
-        assert!(matches!(error, RequestError::Timeout { elapsed, .. } if elapsed == timeout));
+            .expect_err("a timeout one second beyond the horizon must be refused");
+
+        assert!(matches!(
+            error,
+            RequestError::TimeoutBeyondHorizon { timeout: refused, .. } if refused == timeout
+        ));
+        assert!(
+            transport.last_published().is_none(),
+            "no request, with or without a deadline header, may be published"
+        );
     }
 
     #[tokio::test(start_paused = true)]

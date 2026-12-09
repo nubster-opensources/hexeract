@@ -36,8 +36,8 @@ pub const REPLY_ERROR_MESSAGE_TYPE: &str = "hexeract.rpc.error";
 /// milliseconds in UTC.
 ///
 /// One instant has exactly one rendering in this form, which keeps the
-/// canonical representation stable for envelope authentication. Optional: a
-/// request without this header is served with no deadline.
+/// canonical representation stable for envelope authentication. Required: a
+/// responder refuses a request without this header.
 pub const DEADLINE_HEADER: &str = "x-hexeract-deadline";
 
 /// Reserved header names this module allows a formatter to disclose.
