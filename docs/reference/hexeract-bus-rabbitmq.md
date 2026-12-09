@@ -10,13 +10,24 @@ The full rustdoc lives at <https://docs.rs/hexeract-bus-rabbitmq>.
 
 | Item | Role |
 | --- | --- |
-| `RabbitMqConnection::connect(uri)` | Connect with the default configuration, retrying transient failures with bounded exponential backoff. Logs each failure at `warn`. Returns `BusError::Connection` once the attempts are spent. |
+| `RabbitMqConnection::connect(uri)` | Connect with the default configuration (which refuses a cleartext `amqp://` to a host outside loopback, see [Transport policy](#transport-policy)), retrying transient failures with bounded exponential backoff. Logs each failure at `warn`. Returns `BusError::Connection` once the attempts are spent. |
 | `RabbitMqConnection::connect_with_config(uri, config)` | Connect with a `RabbitMqConnectionConfig`: TLS settings (private CA, client certificate) and retry settings, kept for every attempt. |
 | `RabbitMqConnectionConfig::with_retry_attempts(n)` | Number of connection attempts (default `DEFAULT_RETRY_ATTEMPTS`). Zero counts as one; `1` makes a single attempt. |
 | `RabbitMqConnectionConfig::with_retry_base_delay(delay)` | Delay before the second attempt, doubled on each retry (default `DEFAULT_RETRY_BASE_DELAY`). |
 | `RabbitMqConnection::create_channel()` | Open a fresh AMQP channel. |
 | `RabbitMqConnection::with_channel(|ch| async { ... })` | Open a short-lived channel, hand it to the closure, drop on return. Used by every topology helper. |
+| `RabbitMqConnectionConfig::allow_insecure_plaintext_transport()` | Lift the cleartext refusals described under [Transport policy](#transport-policy). |
 | `DEFAULT_RETRY_ATTEMPTS = 5`, `DEFAULT_RETRY_BASE_DELAY = 250 ms` | Defaults of `RabbitMqConnectionConfig`, hence of every connect path of the crate. |
+| `redact_uri(uri)` | Render a connection URI safe to log: `scheme://***@host[:port][/vhost]`, dropping the user and password, or `<redacted AMQP URI>` when the host cannot be isolated. It is scheme-agnostic and never echoes a password. |
+
+### Transport policy
+
+Every connect path of the crate (`RabbitMqConnection::connect`, `connect_with_config`, `RabbitMqTransport::new` and `new_with_config`, `connect_request_client`, a worker's connection) applies the same policy before any socket opens. Two configurations are refused with a permanent (non-retryable) `BusError::Connection`:
+
+- an `amqp://` URI to a host outside loopback, because the AMQP handshake carries the broker password in cleartext;
+- TLS material (private CA, client identity) paired with an `amqp://` URI, which would be discarded and leave the session in cleartext.
+
+`amqps://` is always accepted, and `amqp://` to loopback is accepted when no TLS material is configured. `RabbitMqConnectionConfig::allow_insecure_plaintext_transport()` lifts both refusals; use it for a test harness or a broker that has no TLS listener yet, never as a default. The CLI exposes the same opt-out as `--insecure-plaintext` (see [CLI](cli.md#hexeract-bus)).
 
 ### TLS with a private CA or mTLS
 
@@ -95,7 +106,9 @@ plaintext `amqp://` URI is refused with a permanent connection error rather
 than silently ignored, so a mis-templated scheme cannot downgrade a session to
 cleartext while the deployment believes it runs mutual TLS. A test harness that
 deliberately reuses one configuration across both transports opts out with
-`RabbitMqConnectionConfig::allow_insecure_plaintext_transport`.
+`RabbitMqConnectionConfig::allow_insecure_plaintext_transport`, which also lifts
+the refusal of a plaintext `amqp://` to a host outside loopback (see
+[Transport policy](#transport-policy)).
 
 A rejected certificate (unknown authority, hostname outside the SAN, expired
 certificate, refused client certificate) is classified as a permanent
@@ -222,8 +235,11 @@ see the [production checklist](../operations/production-checklist.md).
 | `.ack_mode(AckMode)` | `Manual` (default), `AckOnReceive`, or `Unacknowledged`. |
 | `.max_attempts(n)` | Default 5. |
 | `.prefetch(n)` | Default 16. |
+| `.retry_delay(delay)` | Broker-side delay before a failed delivery is redelivered, enforced by the TTL of the `<queue>.retry` wait queue (default `DEFAULT_RETRY_DELAY`, 5 s, in `hexeract_bus_rabbitmq::worker`). Changing it for an existing wait queue makes the declaration fail with a broker precondition error: delete the `<queue>.retry` queue first. |
+| `.max_payload_bytes(bytes)` | Largest payload the worker accepts (default `DEFAULT_MAX_PAYLOAD_BYTES`, 1 MiB, in `hexeract_bus_rabbitmq::worker`). An oversize delivery is rejected before it is copied or deserialized and follows the poison path. |
 | `.dead_letter_routing_key(rk)` | Routes exhausted deliveries to that routing key on the default exchange. |
 | `.metadata_limits(limits)` | Bounds the AMQP metadata of an inbound delivery. See [Metadata limits](#metadata-limits). |
+| `.envelope_security(security)` | Verify every delivery before it is settled or dispatched, and expose the outcome to handlers as `HandlerContext::authentication`. See [Envelope signing and verification](#envelope-signing-and-verification) and [Envelope security](../concepts/envelope-security.md). |
 | `.declare_queue()` | Opt in: the worker declares the queue it consumes (durable, not exclusive, not auto-delete) when it starts, before consuming. Without it the queue belongs to the operator and is never declared. Against an existing queue declared with other arguments, `run` fails with a `BusError` carrying the broker's `PRECONDITION_FAILED`. |
 | `.build()?` | Returns `RabbitMqWorker`. Errors if `.queue(...)` was never set. |
 | `RabbitMqWorker::run(cancel)` | Drives the consume loop until the `CancellationToken` fires. |
@@ -233,7 +249,7 @@ see the [production checklist](../operations/production-checklist.md).
 | `AckMode::Manual` | Default. At-least-once. Retries per `message_id` up to `max_attempts`, then DLR or drop. |
 | `AckMode::AckOnReceive` | At-most-once. Explicit `basic_ack` on receive before the handler runs (`no_ack = false`). |
 | `AckMode::Unacknowledged` | Fire-and-forget. Consumer-side `no_ack = true`, lossy on handler failure or crash. |
-| `.shutdown_grace(duration)` | Grace period granted to in-flight handlers after cancellation (default 30 s). Handlers still running when it expires are aborted and `run` returns `BusError::ShutdownDrainTimedOut`. |
+| `.shutdown_grace(duration)` | Grace period granted to in-flight handlers after cancellation (default `DEFAULT_SHUTDOWN_GRACE`, 30 s, re-exported at the crate root). Handlers still running when it expires are aborted and `run` returns `BusError::ShutdownDrainTimedOut`. |
 | `.max_buffered(n)` | Bounds the in-memory delivery buffer under `AckMode::Unacknowledged`; `n` must be at least 1 and `build()` rejects zero (omit the call for an unbounded consumer, not recommended). Has no effect under `AckMode::Manual` or `AckMode::AckOnReceive`, which are already bounded by `basic.qos` prefetch. |
 
 See the [worker concept](../concepts/worker.md), the [ack modes](../concepts/ack-modes.md) and the [retry policy](../concepts/retry-policy.md).
@@ -260,7 +276,7 @@ see [Migration v0.6 to v0.7: envelope authenticity on the RabbitMQ transport](..
 | `VerificationPolicy::Required` | The default. Refuses any envelope that is not authenticated. |
 | `VerificationPolicy::AllowInsecureUnauthenticatedEnvelopes` | Accepts unauthenticated envelopes. Named at that length on purpose: it disables the only defence against a forged message, and is meant for local development. |
 
-A valid signature proves who minted an envelope and that its covered headers
+The model, the exact fields the signature covers and the behaviour on a failed verification are in [Envelope security](../concepts/envelope-security.md). A valid signature proves who minted an envelope and that its covered headers
 and payload were not altered. It does not prove the envelope is being seen for
 the first time: a captured signed message verifies again, indefinitely, for as
 long as its key is trusted. Replay is bounded by consumer-side deduplication,

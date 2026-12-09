@@ -58,9 +58,9 @@ impl Middleware for TimeoutMiddleware { /* ... */ }
 
 Races the inner pipeline against a timer. On expiration it fires `ctx.cancellation`, keeps polling the handler for the grace period (`DEFAULT_TIMEOUT_GRACE` unless changed with `with_grace`) so it can observe the cancellation and clean up, then drops it and returns `HexeractError::Timeout { type_name, duration, .. }`. The result is a `Timeout` even when the handler finishes during the grace period: the deadline was missed, and the grace is for cleanup. `with_grace(Duration::ZERO)` cancels and drops straight away. A handler that blocks its thread never yields to the runtime, so move blocking work to `tokio::task::spawn_blocking`.
 
-**Cancellation semantics.** When the timeout fires, the inner future is dropped at its next await point. `Drop` implementations in the inner future run normally; partial state should be guarded by RAII if your handler mutates external resources.
+**Cancellation semantics.** When the timeout fires, the middleware fires `ctx.cancellation`, keeps polling the inner future for the grace period, then drops it. `Drop` implementations in the inner future run at that point; partial state should be guarded by RAII if your handler mutates external resources. A handler that selects on `ctx.cancellation` can stop on its own inside the grace period.
 
-**`Duration::ZERO`** polls the inner future once and returns `Timeout` if it has not completed. Useful for tight no-op handlers; rarely useful in production.
+**`Duration::ZERO`** polls the inner future once: if it completes at once its result is returned. Otherwise the timeout fires immediately, `ctx.cancellation` is fired, the future is polled for the grace period (so for up to `DEFAULT_TIMEOUT_GRACE`, 1 s, unless changed with `with_grace`), and `Timeout` is returned even if the handler finishes during it. Rarely useful in production.
 
 ## Recommended order
 
@@ -79,7 +79,7 @@ let mediator = MediatorBuilder::new()
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-With the inverse order, `TracingMiddleware` sits inside `TimeoutMiddleware`: the span still opens and the "entering" event is emitted, but when the timeout fires the inner future is dropped, so the "completed" or "failed" exit events from `TracingMiddleware` are never emitted. The recommended order keeps the full entry-to-exit record in the span.
+With the inverse order, `TracingMiddleware` sits inside `TimeoutMiddleware`: the span still opens and the "entering" event is emitted, but when the timeout fires, the inner future is dropped once the grace period is over, so the "completed" or "failed" exit events from `TracingMiddleware` are never emitted (unless the handler finishes inside the grace period, in which case its result is discarded in favour of `Timeout` and the events are still not emitted). The recommended order keeps the full entry-to-exit record in the span.
 
 ## Error variant
 

@@ -27,7 +27,10 @@ The full rustdoc lives at <https://docs.rs/hexeract-core>.
 | Item | Role |
 | --- | --- |
 | `MessageEnvelope` | Type-erased metadata carried alongside a dispatch: the message's fully-qualified type name, its `MessageId` and its `CorrelationId`. Built through `for_command`, `for_query` or `for_notification`. |
-| `HandlerContext` | Carries `message_id`, `correlation_id`, a `CancellationToken` for cooperative cancellation and the active `tracing::Span`. |
+| `HandlerContext` | `#[non_exhaustive]`. Carries `message_id`, `correlation_id`, a `CancellationToken` for cooperative cancellation, the active `tracing::Span` and, since v0.7.0, `authentication: PublisherAuthentication`, what the transport established about the publisher (`PublisherAuthentication::NotEnforced` for a fresh context built with `HandlerContext::new`). `with_authentication(authentication)` sets it; only a transport worker on its dispatch path should call it, since a value set without a verified signature is a false assertion handlers may rely on. |
+| `PublisherAuthentication` | `#[non_exhaustive]`. `NotEnforced` (no envelope security configured, nothing was checked), `WaivedUnsigned` (envelope security is configured and an unsigned envelope was accepted under an explicit waiver) or `Authenticated(PublisherIdentity)` (a signature was checked against a known key). See [Envelope security](../concepts/envelope-security.md). |
+| `PublisherIdentity` | The publisher a handler may authorize against: `issuer()` returns the verified issuer. `from_verified_issuer(issuer)` builds one; call it only with an issuer a verification established. |
+| `RequestId` | Identity of one request-reply call (`UUIDv7`), distinct from `CorrelationId`: it keys the caller's pending-reply slot, and two concurrent calls from one handler share a correlation but never a request id. `new()`, `as_uuid()`. |
 | `MessageId` | Unique identifier for one message instance, backed by a `Uuid`. |
 | `CorrelationId` | Identifier linking a chain of causally related messages. |
 
@@ -45,7 +48,7 @@ The full rustdoc lives at <https://docs.rs/hexeract-core>.
 
 | Item | Role |
 | --- | --- |
-| `HexeractError` | Unified, `#[non_exhaustive]` framework error: `HandlerNotFound`, `HandlerFailed`, `Timeout`, `DowncastFailed`, `InputDowncastFailed`, `Cancelled`, `PublishFailed { failures: Vec<NotificationFailure>, .. }`, `Dispatch(String)`. Variants carrying data are built through constructors (`handler_not_found`, `handler_failed`, `timeout`, `cancelled`, `publish_failed`, ...) rather than by literal. |
+| `HexeractError` | Unified, `#[non_exhaustive]` framework error: `HandlerNotFound`, `HandlerFailed`, `Timeout`, `DowncastFailed`, `InputDowncastFailed`, `Cancelled`, `PublishFailed { failures: Vec<NotificationFailure>, .. }`, `HandlerPanicked { payload }` (new in v0.7.0: a handler panic caught and reported as an error, built with `handler_panicked`; the mediator raises it for a notification handler during `publish`), `Dispatch(String)`. Variants carrying data are built through constructors (`handler_not_found`, `handler_failed`, `timeout`, `cancelled`, `publish_failed`, ...) rather than by literal. |
 | `NotificationFailure` | One handler's typed error from a `PublishFailed` fan-out, pairing `handler: &'static str` with the original `HexeractError` (source chain intact). |
 
 ### Handler registration metadata
