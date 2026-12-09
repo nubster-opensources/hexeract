@@ -1,6 +1,6 @@
 # From Wolverine (.NET) to Hexeract
 
-[Wolverine](https://wolverinefx.net/) is a .NET messaging framework that unifies in-process mediator dispatch, message bus transport, transactional outbox and sagas under one API. Hexeract is the closest Rust analogue: same six-dimension scope (Mediator, Bus, Outbox, Sagas, Scheduler, Request/Reply), with v0.3.0 covering Outbox, Bus and Mediator.
+[Wolverine](https://wolverinefx.net/) is a .NET messaging framework that unifies in-process mediator dispatch, message bus transport, transactional outbox and sagas under one API. Hexeract is the closest Rust analogue: same six-dimension scope (Mediator, Bus, Outbox, Sagas, Scheduler, Request/Reply). The current release, v0.7.0, covers Mediator, Bus, Outbox, Scheduler and Request/Reply; Sagas are still on the roadmap.
 
 This guide is for engineers porting a Wolverine service to Rust or running both side by side.
 
@@ -10,14 +10,15 @@ This guide is for engineers porting a Wolverine service to Rust or running both 
 | --- | --- |
 | Message handler (`public void Handle(Foo cmd)` discovered by convention) | `CommandHandler<Foo>` trait impl + explicit registration |
 | `IMessageBus.SendAsync(cmd)` (await response) | `mediator.send(cmd)` |
-| `IMessageBus.InvokeAsync<T>(cmd)` | `mediator.send(cmd)` (return type is `C::Output`) |
+| `IMessageBus.InvokeAsync<T>(cmd)` (in process) | `mediator.send(cmd)` (return type is `C::Output`) |
+| `IMessageBus.InvokeAsync<T>(cmd)` (answered by another service through the broker) | `RequestClient::request(request)`, answered by a `RequestHandler`; see [Request and reply](../concepts/request-reply.md) |
 | `IMessageBus.PublishAsync(evt)` (fire and forget) | `mediator.publish(evt)` |
 | `[Transactional]` attribute auto-wires outbox | Wire `hexeract-outbox` explicitly through `PgOutboxPublisher::publish_in_tx` |
 | `IWolverineMiddleware` (pre/post hooks) | `Middleware` trait (single async `execute` wrapping `next.run`) |
 | `[ChainPolicy]` (conditional middlewares) | Branch inside `Middleware::execute` on `envelope.type_name()` |
 | `services.UseWolverine(opts => { opts.Discovery.IncludeAssembly(...) })` | `MediatorBuilder::new().register_*().build()` |
-| Saga state stored by Wolverine | Not in v0.3.0; sagas planned for the milestone after the v0.3.0 release |
-| Scheduled messages (`bus.ScheduleAsync(cmd, time)`) | Not in v0.3.0; scheduler planned |
+| Saga state stored by Wolverine | Not available yet; sagas are on the roadmap |
+| Scheduled messages (`bus.ScheduleAsync(cmd, time)`) | `hexeract-scheduler`: one-shot and cron schedules dispatched to the bus, the outbox or the mediator; see [Scheduler quick start](../getting-started/scheduler-quick-start.md) |
 
 Wolverine's value proposition is convention over configuration: message handlers are discovered by scanning assemblies for matching signatures. Hexeract chooses explicit registration through the fluent builder, with the `#[handler]` macro emitting metadata for `verify_handlers()` to catch the typo-class of bugs.
 
@@ -133,14 +134,13 @@ The standard pattern is:
 
 ```rust,ignore
 async fn handle(&self, cmd: CreateUser, ctx: &HandlerContext) -> Result<u64, HexeractError> {
-    let mut client = self.pool.get().await?;
-    let mut tx = client.transaction().await?;
+    let mut tx = self.pool.begin().await.map_err(HexeractError::handler_failed)?;
 
     let id = self.repo.insert_in_tx(&mut tx, &cmd.email).await?;
 
     self.outbox.publish_in_tx(&mut tx, &UserCreated { id }).await?;
 
-    tx.commit().await?;
+    tx.commit().await.map_err(HexeractError::handler_failed)?;
     Ok(id)
 }
 ```
@@ -151,13 +151,11 @@ This split is more verbose than Wolverine's `[Transactional]` attribute, but it 
 
 ## What is missing from Hexeract today
 
-If your Wolverine service relies on these, Hexeract has them on the roadmap:
+If your Wolverine service relies on this, Hexeract has it on the roadmap:
 
-- **Sagas** with persisted state and timeouts. Planned for the milestone after v0.3.0.
-- **Scheduled messages** (`bus.ScheduleAsync`). Planned same.
-- **Request/Reply over the bus** (correlation-id-based RPC pattern). Planned same.
+- **Sagas** with persisted state and timeouts. Not available yet.
 
-For everything covered today (Mediator, Bus, Outbox), Hexeract should give you feature parity with a Rust ergonomic surface.
+Scheduled messages (`hexeract-scheduler`) and request/reply over the bus (`RequestClient`, `RequestHandler`) shipped in the 0.x releases up to v0.7.0. For everything covered today (Mediator, Bus, Outbox, Scheduler, Request/Reply), Hexeract should give you feature parity with a Rust ergonomic surface.
 
 ## Cultural shift
 
