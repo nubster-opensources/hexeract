@@ -94,14 +94,15 @@ let transport = RabbitMqTransport::new_with_config(
 .await?;
 ```
 
-For request-reply, the caller signs its requests with `RabbitMqRequestClientConfig::with_outbound_envelope_security`, and verifies replies with `RabbitMqRequestClientConfig::with_envelope_security` (an `InboundEnvelopeSecurity`). The responder signs its replies with the security of the transport its worker was built from.
+For request-reply, the caller signs its requests with `RabbitMqRequestClientConfig::with_outbound_envelope_security`, and verifies replies with `RabbitMqRequestClientConfig::with_envelope_security` (an `InboundEnvelopeSecurity`). The responder signs its replies with the security of the `RabbitMqTransport` it passes to `RabbitMqWorkerBuilder::register_request_handler`.
 
 **Consumer side.** Build an `InboundEnvelopeSecurity` and give it to the worker builder.
 
 ```rust
 let config = EnvelopeSecurityConfig::new(Audience::new("ledger-service")?);
 let security = Arc::new(InboundEnvelopeSecurity::new(verification_keys, config));
-let worker = RabbitMqWorker::builder(transport, "ledger.commands")
+let worker = RabbitMqWorkerBuilder::new(connection)
+    .queue("ledger.commands")
     .envelope_security(security)
     // ... handlers ...
     .build()?;

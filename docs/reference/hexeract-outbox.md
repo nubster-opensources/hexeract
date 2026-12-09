@@ -1,6 +1,6 @@
 # `hexeract-outbox` API reference
 
-Backend-agnostic core of the outbox feature. Pair with [`hexeract-outbox-sql`](hexeract-outbox-sql.md) for the PostgreSQL, MySQL and SQLite backends. (`hexeract-outbox-postgres` is deprecated since 0.4.0.)
+Backend-agnostic core of the outbox feature. Pair with [`hexeract-outbox-sql`](hexeract-outbox-sql.md) for the PostgreSQL, MySQL and SQLite backends. (`hexeract-outbox-postgres` was deprecated in 0.4.0 and removed in 0.5.0.)
 
 The full rustdoc lives at <https://docs.rs/hexeract-outbox>.
 
@@ -60,19 +60,37 @@ pub trait OutboxStore: Send + Sync + 'static {
     async fn acquire(&self) -> Result<Self::Client, OutboxError>;
     async fn begin<'a>(&self, client: &'a mut Self::Client) -> Result<Self::Tx<'a>, OutboxError>;
     async fn poll<'a>(&self, tx: &mut Self::Tx<'a>, batch_size: usize, max_attempts: u32) -> Result<Vec<OutboxEnvelope>, OutboxError>;
-    async fn mark_delivered<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid) -> Result<(), OutboxError>;
-    async fn mark_failed<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid, error: &str, retry_in: Duration) -> Result<(), OutboxError>;
+    async fn mark_delivered<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid, claimed_attempt: u32) -> Result<bool, OutboxError>;
+    async fn mark_failed<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid, error: &str, retry_in: Duration, claimed_attempt: u32) -> Result<bool, OutboxError>;
     async fn commit<'a>(&self, tx: Self::Tx<'a>) -> Result<(), OutboxError>;
 
-    // Default no-op implementations; SQL backends override both.
-    async fn mark_dead_lettered<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid, error: &str) -> Result<(), OutboxError> { Ok(()) }
-    async fn claim<'a>(&self, tx: &mut Self::Tx<'a>, event_ids: &[Uuid], lease_for: Duration) -> Result<(), OutboxError> { Ok(()) }
+    // Default implementations; SQL backends override both.
+    async fn mark_dead_lettered<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid, error: &str, claimed_attempt: u32) -> Result<bool, OutboxError> { Ok(true) }
+    async fn claim<'a>(&self, tx: &mut Self::Tx<'a>, claims: &[(Uuid, u32)], lease_for: Duration) -> Result<Vec<Uuid>, OutboxError> { /* every candidate */ }
 }
 ```
 
-`mark_failed` receives `retry_in: Duration`, a relative duration from now that the backend adds to the database clock when scheduling the next attempt. `mark_dead_lettered` and `claim` have default no-op implementations; the SQL backends override them.
+Settling an envelope is fenced on the attempt number its claim wrote (new in 0.7.0). `claim` advances `attempts` by one and takes a soft lease; `claims` pairs each candidate `event_id` with the `attempts` value `poll` read, and the update applies only while the stored value still equals it. `claim` returns the identifiers it actually claimed, and the worker dispatches only those. The three settlement methods take that `claimed_attempt` and return a boolean: `true` means the write applied, `false` means a newer owner holds the envelope (the lease was lost), which is not an error and leaves the newer outcome untouched. A backend that does not override `claim` takes no lease and has no fence: the default `claim` returns every candidate and the settlements ignore `claimed_attempt` and return `true`. The default `mark_dead_lettered` returns `true` as well, which for a backend that does override `claim` still does not excuse it from checking the fence on its own writes.
+
+`mark_failed` receives `retry_in: Duration`, a relative duration from now that the backend adds to the database clock when scheduling the next attempt. It does not advance the attempt counter; `claim` does. `mark_dead_lettered` is called by the worker only after `mark_failed` returned `true`, within the same transaction.
 
 Implemented through `async_trait` (boxed futures) to work around `rust-lang/rust#100013` until GAT inference for HRTB lands.
+
+### Idempotent enqueue
+
+```rust
+#[trait_variant::make(Send)]
+pub trait IdempotentOutboxEnqueue: Send + Sync + 'static {
+    async fn enqueue_idempotent(
+        &self,
+        event_id: Uuid,
+        event_type: &str,
+        payload: &[u8],
+    ) -> Result<bool, OutboxError>;
+}
+```
+
+Inserts a pre-serialized event under a caller-supplied `event_id`, keyed on that identifier. `Ok(true)` means a new row was inserted, `Ok(false)` means a row with that `event_id` already existed and the insert was skipped. A producer that may replay the same logical event (the scheduler redelivering a due occurrence after a crash, for example) derives a stable identifier so the retries collapse onto one row. A caller-chosen identifier that is not a UUIDv7 loses the insertion-order property: the rows are still delivered, only their relative poll order is unspecified. The SQL backends implement it on their publishers.
 
 ### Handler contract
 

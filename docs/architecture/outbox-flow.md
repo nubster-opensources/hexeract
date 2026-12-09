@@ -111,7 +111,7 @@ Dead-lettering is opt-in: call `dead_letter_table("name")` on the SQL worker bui
 ## What the outbox does NOT do
 
 - **No cross-DB transaction**. The publisher commits in the caller's DB only. Handlers can talk to a different database (or any other backend) but the cross-system delivery is at-least-once.
-- **No scheduled dispatch**. The Scheduler feature lands in v0.6.
+- **No scheduled dispatch**. Time-based delivery is the job of the scheduler: see [Scheduler flow](scheduler-flow.md).
 - **No polyglot bus brokers**. NATS, Kafka and SQS land in v0.9; RabbitMQ is available today through `hexeract-bus-rabbitmq`.
 
 ## Failure modes

@@ -38,7 +38,7 @@ Two further groups of `x-hexeract-*` headers exist outside the request-reply con
 | `x-hexeract-destination` | Implemented, optional | The routing key the publisher signed the envelope for. Compared with the routing key the delivery arrived on. |
 | `x-hexeract-retry-attempt` | Implemented | Stamped by a `RabbitMqWorker` on its own retry copies (a 64-bit integer). It counts failed attempts, is overwritten if a producer forges it, and is not part of the envelope. |
 
-The six signature headers apply to a request and to a reply alike: a responder signs its replies with the security of its own transport. Their meaning, the exact fields the signature covers and the failure behaviour are in [Envelope security](../concepts/envelope-security.md). Every header the protocol or the signature adds, `x-hexeract-deadline` included, is part of the signed content, so a broker cannot rewrite a deadline without invalidating the signature.
+The six signature headers apply to a request and to a reply alike: a responder signs its replies with the security of the transport it registered the request handler with. Their meaning, the exact fields the signature covers and the failure behaviour are in [Envelope security](../concepts/envelope-security.md). Every header the protocol or the signature adds, `x-hexeract-deadline` included, is part of the signed content, so a broker cannot rewrite a deadline without invalidating the signature.
 
 ## Three identifiers, three purposes
 
