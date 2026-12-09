@@ -12,12 +12,12 @@ The MSRV is pinned in `rust-toolchain.toml` at the repository root and declared 
 
 ## Why we pick the floor we pick
 
-- **1.94** is required by `sqlx` 0.9, which closes RUSTSEC-2026-0459. It is ahead of the August 2026 [Nubster open source fleet baseline](https://github.com/nubster-opensources/.github/blob/main/docs/MSRV_POLICY.md) (1.89).
+- **1.94** is the floor set by the v0.7.0 dependency upgrades (`sqlx` 0.9, which closes RUSTSEC-2026-0459, and `ed25519-dalek` 3; see the CHANGELOG). It is ahead of the August 2026 [Nubster open source fleet baseline](https://github.com/nubster-opensources/.github/blob/main/docs/MSRV_POLICY.md) (1.89).
 - The baseline is reviewed in February and August. Hexeract may move ahead of it only for a concrete language, dependency, correctness, or security requirement.
 
 ## How we verify the MSRV in CI
 
-The repository CI pins `rust-toolchain.toml` to `1.94.0`. The `Format`, `Clippy` and `Build and test` jobs all run on this exact toolchain, which guarantees that nothing newer slips in. A dedicated MSRV job in `ci.yml` runs `cargo build --workspace` on the pinned toolchain to catch regressions introduced by dependency updates.
+The repository CI pins `rust-toolchain.toml` to `1.94.0`. The `Format`, `Clippy` and `Build and test` jobs all run on this exact toolchain, which guarantees that nothing newer slips in. A dedicated `MSRV check` job in `ci.yml` runs `cargo +1.94 check --workspace --all-features` to catch regressions introduced by dependency updates, including code behind optional features.
 
 ## Downstream impact
 

@@ -29,7 +29,7 @@ Use this when you want full control over the pre-flight (run tests against your 
 Requirements (must be installed on your machine):
 
 - `bash`, `git`, `python3`, `gh`
-- `cargo` and the `cargo-release` subcommand pinned to the latest version compatible with our MSRV (`cargo-release 1.1+` requires Rust 1.91+, so we stay on the 0.25 series): `cargo install --locked cargo-release@0.25.20`
+- `cargo` and the `cargo-release` subcommand, pinned to the 0.25 series the scripts were validated with: `cargo install --locked cargo-release@0.25.20`. The pin is for reproducibility, not a toolchain limit: the MSRV (Rust 1.94) would also allow `cargo-release` 1.x, and moving to it is a deliberate change to validate on its own (update this page and `.github/workflows/bump.yml` together)
 
 The script:
 
@@ -37,7 +37,7 @@ The script:
 2. Pulls `origin/main`.
 3. Computes the target version from the bump level.
 4. Creates `release/v<TARGET>-prep` branch.
-5. Graduates `CHANGELOG.md`: moves `[Unreleased]` body under a new `[<TARGET>] - <DATE>` section, refreshes the link refs.
+5. Graduates `CHANGELOG.md`: moves `[Unreleased]` body under a new `[<TARGET>] - <DATE>` section and refreshes the link refs. The script writes a `releases/tag` link for the new version and repoints `[Unreleased]` to `compare/v<TARGET>...HEAD`; the existing convention is a `compare/v<PREVIOUS>...v<TARGET>` link for every version, so review and fix that link by hand in the prep PR.
 6. Runs `cargo release <LEVEL> --workspace --execute --no-confirm` which bumps every `Cargo.toml` version field (path-deps included) in a single consolidated commit.
 7. Runs `cargo fmt --check`, `clippy` strict, full test suite.
 8. Pushes the branch and opens a PR via `gh`.
@@ -70,9 +70,20 @@ The tag push triggers [`.github/workflows/release.yml`](../.github/workflows/rel
 
 Tagging is deliberately a manual step so the human reviewing the PR is also the one who triggers the publish, with full awareness of what is about to leave the workshop.
 
+## Per-crate changelogs
+
+A crate may carry its own `CHANGELOG.md` (today `crates/hexeract-bus-rabbitmq/CHANGELOG.md`), which is packaged with the crate on crates.io. `scripts/release.sh` graduates only the workspace `CHANGELOG.md`, so graduate each crate changelog by hand in the release prep PR: rename its `[Unreleased]` body to `[<TARGET>] - <DATE>` and leave an empty `[Unreleased]` above it. Each crate changelog states that the workspace `CHANGELOG.md` is the complete history.
+
+## Dry run and re-running a release
+
+[`release.yml`](../.github/workflows/release.yml) can also be started by hand from the Actions tab (`workflow_dispatch`). Its `dry_run` input defaults to `true`: nothing is uploaded, the workspace is built, and `cargo publish --dry-run` runs for each crate in order. A dry run resolves workspace dependencies against the registry, so a crate that depends on a version not yet published cannot be fully verified: only `hexeract-core` is checked in full before the first real release of a version, and a dry run may stop at a dependent crate for that reason. Treat a green dry run as a smoke test, not as proof that every crate will publish. Set `dry_run` to `false` only to publish for real.
+
+`scripts/publish-or-skip.sh` makes the publish safe to replay. For each crate it reads the local version, asks the crates.io API whether that exact version exists, and skips the crate if it does. After a partial failure (a timeout, an index that propagated slowly) re-run the workflow on the same tag: the crates already on the registry are skipped and publishing resumes at the first missing one. The registry token is read from the environment only, never from an argument.
+
 ## What the bump script does NOT do
 
 - It does not publish to crates.io. The tag does, via `release.yml`.
+- It does not graduate per-crate changelogs (see above).
 - It does not create the release entry. The tag does.
 - It does not edit your `[Unreleased]` items. Whatever you wrote there is preserved verbatim under the new `[<TARGET>]` section.
 - It does not skip pre-flight checks. If `cargo fmt` or `clippy` or the test suite fails, the bump aborts.
