@@ -1,16 +1,16 @@
 # Hexeract
 
-> Rust messaging framework: Mediator, Bus, Outbox, Scheduler and Request/Reply (available in code, not yet released). Sagas are planned.
+> Rust messaging framework: Mediator, Bus, Outbox, Scheduler and Request/Reply. Sagas are planned.
 
-[![crates.io](https://img.shields.io/crates/v/hexeract-outbox.svg?label=crates.io)](https://crates.io/crates/hexeract-outbox)
-[![docs.rs](https://img.shields.io/docsrs/hexeract-outbox?label=docs.rs)](https://docs.rs/hexeract-outbox)
+[![crates.io](https://img.shields.io/crates/v/hexeract.svg?label=crates.io)](https://crates.io/crates/hexeract)
+[![docs.rs](https://img.shields.io/docsrs/hexeract?label=docs.rs)](https://docs.rs/hexeract)
 [![CI](https://github.com/nubster-opensources/hexeract/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nubster-opensources/hexeract/actions/workflows/ci.yml)
 [![MSRV](https://img.shields.io/badge/MSRV-1.94-blue.svg)](./docs/MSRV_POLICY.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Status](https://img.shields.io/badge/status-alpha-yellow)](#status)
 [![Made with Rust](https://img.shields.io/badge/made%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 
-Hexeract is a server-side messaging framework written in Rust. It unifies an in-process mediator (CQRS), an external message bus (RabbitMQ), a transactional outbox and a durable message scheduler in a single coherent SDK. The framework relies on Rust's type system and procedural macros to provide compile-time guarantees in place of runtime reflection.
+Hexeract is a server-side messaging framework written in Rust. It unifies an in-process mediator (CQRS), an external message bus (RabbitMQ), a transactional outbox, a durable message scheduler and secure typed request/reply over the bus in a single coherent SDK. The framework relies on Rust's type system and procedural macros to provide compile-time guarantees in place of runtime reflection.
 
 Hexeract is sponsored by [Nubster](https://nubster.com).
 
@@ -51,6 +51,7 @@ See the [CHANGELOG](./CHANGELOG.md) for the detailed history.
 | In-process command/query dispatch (CQRS) | Mediator | `hexeract-mediator` |
 | Publish and consume over a broker | Message bus | `hexeract-bus` |
 | A RabbitMQ transport | AMQP backend | `hexeract-bus-rabbitmq` |
+| Typed request/reply over the bus, with deadlines and signed envelopes | Request/Reply | `hexeract-bus`, `hexeract-bus-rabbitmq` |
 | Schedule delayed or recurring messages | Scheduler | `hexeract-scheduler` |
 | A SQL scheduler store on Postgres, MySQL or SQLite | SQL backends | `hexeract-scheduler-sql` |
 | Everything wired together | Umbrella facade | `hexeract` |
@@ -95,27 +96,28 @@ impl Handler<UserRegistered> for AuditWriter {
     }
 }
 
-# async fn run(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-let publisher = PgOutboxPublisher::new(pool.clone(), "audit_outbox")?;
+async fn run(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    let publisher = PgOutboxPublisher::new(pool.clone(), "audit_outbox")?;
 
-let worker = PgOutboxWorkerBuilder::new(pool.clone())
-    .table_name("audit_outbox")
-    .register_handler::<UserRegistered, _>(AuditWriter)
-    .poll_interval(Duration::from_millis(50))
-    .build()?;
+    let worker = PgOutboxWorkerBuilder::new(pool.clone())
+        .table_name("audit_outbox")
+        .register_handler::<UserRegistered, _>(AuditWriter)
+        .poll_interval(Duration::from_millis(50))
+        .build()?;
 
-let cancel = CancellationToken::new();
-let join = tokio::spawn(worker.run(cancel.clone()));
+    let cancel = CancellationToken::new();
+    let join = tokio::spawn(worker.run(cancel.clone()));
 
-// inside a business use case:
-let mut tx = pool.begin().await?;
-let event_id = publisher.publish_in_tx(&mut tx, &UserRegistered { user_id: Uuid::new_v4() }).await?;
-tx.commit().await?;
-println!("published event {event_id}");
+    // inside a business use case:
+    let mut tx = pool.begin().await?;
+    let event_id = publisher.publish_in_tx(&mut tx, &UserRegistered { user_id: Uuid::new_v4() }).await?;
+    tx.commit().await?;
+    println!("published event {event_id}");
 
-cancel.cancel();
-join.await??;
-# Ok(()) }
+    cancel.cancel();
+    join.await??;
+    Ok(())
+}
 ```
 
 See [`docs/getting-started/outbox-quick-start.md`](./docs/getting-started/outbox-quick-start.md) for the full integration walkthrough.
@@ -156,26 +158,27 @@ impl Handler<OrderPlaced> for Projector {
     }
 }
 
-# async fn run(uri: &str) -> Result<(), Box<dyn std::error::Error>> {
-let transport = RabbitMqTransport::new(uri).await?;
-let consumer_conn = RabbitMqConnection::connect(uri).await?;
+async fn run(uri: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let transport = RabbitMqTransport::new(uri).await?;
+    let consumer_conn = RabbitMqConnection::connect(uri).await?;
 
-let worker = RabbitMqWorkerBuilder::new(consumer_conn)
-    .queue("orders.received")
-    .register_handler::<OrderPlaced, _>(Projector)
-    .build()?;
+    let worker = RabbitMqWorkerBuilder::new(consumer_conn)
+        .queue("orders.received")
+        .register_handler::<OrderPlaced, _>(Projector)
+        .build()?;
 
-let cancel = CancellationToken::new();
-let join = tokio::spawn(worker.run(cancel.clone()));
+    let cancel = CancellationToken::new();
+    let join = tokio::spawn(worker.run(cancel.clone()));
 
-let message_id = transport
-    .publish("orders.received", &OrderPlaced { order_id: Uuid::new_v4() })
-    .await?;
-println!("published message {message_id}");
+    let message_id = transport
+        .publish("orders.received", &OrderPlaced { order_id: Uuid::new_v4() })
+        .await?;
+    println!("published message {message_id}");
 
-cancel.cancel();
-join.await??;
-# Ok(()) }
+    cancel.cancel();
+    join.await??;
+    Ok(())
+}
 ```
 
 > **In production**, declare your topology once at service startup (or out of band through the CLI). The `topology::ensure_topology` helper and the CLI live for dev convenience; do not call them on the hot path.
@@ -227,14 +230,15 @@ impl CommandHandler<Greet> for GreetHandler {
     }
 }
 
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let mediator = MediatorBuilder::new()
-    .register_command_handler::<Greet, _>(GreetHandler)
-    .build()?;
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mediator = MediatorBuilder::new()
+        .register_command_handler::<Greet, _>(GreetHandler)
+        .build()?;
 
-let greeting = mediator.send(Greet { name: "world".into() }).await?;
-assert_eq!(greeting, "hello world");
-# Ok(()) }
+    let greeting = mediator.send(Greet { name: "world".into() }).await?;
+    assert_eq!(greeting, "hello world");
+    Ok(())
+}
 ```
 
 Queries (`Mediator::query`) and notifications (`Mediator::publish`) follow the same pattern. Notifications fan out to every handler registered for the type in registration order; failures are aggregated so siblings keep running. Wire your own `Middleware` implementations through `MediatorBuilder::with_middleware` to add tracing, timeouts or any cross-cutting behavior around every dispatch.
@@ -265,17 +269,18 @@ impl Event for ReminderDue {
     const EVENT_TYPE: &'static str = "reminders.due";
 }
 
-# async fn run(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-let store = PgScheduleStore::new(pool, "scheduled_messages")?;
+async fn run(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    let store = PgScheduleStore::new(pool, "scheduled_messages")?;
 
-let reminder = ReminderDue { reminder_id: Uuid::new_v4(), note: "renew your subscription".into() };
-let message = ScheduledMessage::delay(
-    Target::bus("reminders.due"),
-    SystemTime::now() + Duration::from_secs(60),
-    &reminder,
-)?;
-store.insert(&message, 5).await?;
-# Ok(()) }
+    let reminder = ReminderDue { reminder_id: Uuid::new_v4(), note: "renew your subscription".into() };
+    let message = ScheduledMessage::delay(
+        Target::bus("reminders.due"),
+        SystemTime::now() + Duration::from_secs(60),
+        &reminder,
+    )?;
+    store.insert(&message, 5).await?;
+    Ok(())
+}
 ```
 
 A `SchedulerBuilder`-driven worker polls the store, claims due occurrences under a lease and dispatches them to the mediator, the bus or the outbox, with bounded backoff and dead-lettering on exhausted retries. See [`docs/getting-started/scheduler-quick-start.md`](./docs/getting-started/scheduler-quick-start.md) for the full walkthrough, including cron triggers and live schedule control.
@@ -288,18 +293,17 @@ Building event-driven services in Rust today means manually wiring a broker clie
 - **Bus**, publish and consume over a message broker through a unified transport abstraction.
 - **Outbox**, save business state and outgoing messages atomically in a single database transaction.
 - **Scheduler**, schedule a message for later (one-shot delay or recurring cron) and deliver it durably to the mediator, the bus or the outbox.
+- **Request/Reply**, call a responder over the bus and await a typed reply, with a mandatory distributed deadline and optionally signed envelopes.
 
 The bet behind Hexeract is that Rust's compile-time guarantees turn the outbox pattern from a vigilance discipline into something the type system enforces.
 
 ## Roadmap
 
-Available today: Mediator, Bus, Outbox, the durable Scheduler, and
-delivery reliability (dead-letter handling, publisher confirms, idempotent
-outbox enqueue). The consumer-side Inbox (persistent deduplication) is planned
-for v0.8.0.
-
-Request/Reply is implemented in code (unreleased), see the CHANGELOG's
-`[Unreleased]` section. Planned: Sagas. See
+Available today: Mediator, Bus, Outbox, the durable Scheduler, delivery
+reliability (dead-letter handling, publisher confirms, idempotent outbox
+enqueue) and secure Request/Reply (v0.7.0, see the CHANGELOG's `[0.7.0]`
+section). The consumer-side Inbox (persistent deduplication) is planned for
+v0.8.0. Planned: Sagas. See
 [`docs/explanation/roadmap.md`](./docs/explanation/roadmap.md).
 
 ## What Hexeract is **not**

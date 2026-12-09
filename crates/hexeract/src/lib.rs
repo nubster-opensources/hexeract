@@ -2,9 +2,9 @@
 //!
 //! Hexeract is an opinionated messaging framework for Rust. It unifies
 //! in-process mediator dispatch, multi-broker bus transport, a
-//! transactional outbox and a durable scheduler in a single ergonomic
-//! crate. Request/reply is available in the source tree but not yet released,
-//! and sagas are planned for a future release (see
+//! transactional outbox, a durable scheduler and secure request/reply over
+//! the bus in a single ergonomic crate. Request/reply ships since v0.7.0 (see
+//! `hexeract-bus`), and sagas are planned for a future release (see
 //! [the roadmap](https://github.com/nubster-opensources/hexeract/blob/main/docs/explanation/roadmap.md)).
 //!
 //! This facade re-exports every shipped sub-crate behind opt-in

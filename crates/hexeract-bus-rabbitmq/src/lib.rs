@@ -2,15 +2,16 @@
 //!
 //! This crate plugs the `hexeract-bus` [`hexeract_bus::Transport`]
 //! contract on top of [`lapin`], the de-facto async AMQP 0.9.1 client
-//! for Rust. It ships four building blocks:
+//! for Rust. It ships these building blocks:
 //!
 //! - [`RabbitMqConnection`]: a thin wrapper over [`lapin::Connection`]
 //!   that exposes a bounded retry loop for the **initial** connection.
-//!   Once connected, there is no automatic reconnect: if the broker
-//!   drops the connection the worker surfaces
+//!   A consumer connection does not reconnect on its own: if the broker
+//!   drops it the worker surfaces
 //!   [`hexeract_bus::BusError::Connection`] and the caller rebuilds the
 //!   worker (see [`worker::RabbitMqWorker::run`] for the recommended
-//!   supervisor loop).
+//!   supervisor loop). The publisher connection, in contrast, enables
+//!   `lapin` auto-recovery and heals itself after a broker outage.
 //! - [`ChannelPool`]: a small per-publisher pool of [`lapin::Channel`]
 //!   handles, reusing channels across publishes instead of opening one
 //!   per call.
@@ -19,6 +20,11 @@
 //!   default exchange or a typed [`hexeract_bus::Exchange`].
 //! - The [`topology`] module: dev-convenience helpers that apply
 //!   `hexeract-bus` topology declarations on a running broker.
+//! - Request/reply: [`connect_request_client`] assembles a ready-to-use
+//!   [`hexeract_bus::RequestClient`] on an exclusive reply inbox that a
+//!   supervisor keeps alive across broker losses, and
+//!   [`worker::RabbitMqWorkerBuilder::register_request_handler`] serves
+//!   requests on the responder side.
 //!
 //! Integration testing relies on `testcontainers` against a real
 //! RabbitMQ container; those tests are tagged `#[ignore]` and run via
