@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use hexeract_core::{HandlerContext, RequestId};
 use tracing::Instrument;
 
-use crate::deadline::{DeadlineReading, LocalDeadline};
+use crate::deadline::{DeadlineReading, DeadlineViolation, LocalDeadline};
 use crate::remote_error::{RemoteErrorPayload, RemoteErrorType};
 use crate::request_context::RequestContext;
 use crate::responder_counters::{ResponderCounters, ResponderCountersSnapshot};
@@ -113,7 +113,7 @@ where
         request_id: RequestId,
     ) -> Result<ControlFlow<(), Option<LocalDeadline>>, BusError> {
         match read_deadline(envelope, SystemTime::now()) {
-            DeadlineReading::Absent => Ok(ControlFlow::Continue(None)),
+            DeadlineReading::Invalid(DeadlineViolation::Missing) => Ok(ControlFlow::Continue(None)),
             DeadlineReading::Live(deadline) => Ok(ControlFlow::Continue(Some(deadline))),
             DeadlineReading::Expired => {
                 self.counters.count_expired_deadline();
@@ -1710,6 +1710,31 @@ mod tests {
 
         assert!(!ran.load(Ordering::Relaxed), "the handler must not run");
         let recorded = publisher.last_published().expect("an error reply");
+        let payload: RemoteErrorPayload =
+            serde_json::from_slice(&recorded.payload).expect("payload must decode");
+        assert_eq!(payload.error_type, RemoteErrorType::Malformed);
+        assert_eq!(counters.snapshot().invalid_deadline, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_a_deadline_is_answered_malformed_and_never_runs_the_handler() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let publisher = Arc::new(RecordingReplyPublisher::default());
+        let counters = ResponderCounters::default();
+        let erased = RepliedHandler::with_counters(
+            RecordingHandler {
+                ran: Arc::clone(&ran),
+            },
+            Arc::clone(&publisher),
+            counters.clone(),
+        );
+        let request = request_envelope(Some("amq.gen-inbox"));
+
+        erased.handle(&request, &ctx()).await.unwrap();
+
+        assert!(!ran.load(Ordering::Relaxed), "the handler must not run");
+        let recorded = publisher.last_published().expect("an error reply");
+        assert_eq!(recorded.message_type, REPLY_ERROR_MESSAGE_TYPE);
         let payload: RemoteErrorPayload =
             serde_json::from_slice(&recorded.payload).expect("payload must decode");
         assert_eq!(payload.error_type, RemoteErrorType::Malformed);

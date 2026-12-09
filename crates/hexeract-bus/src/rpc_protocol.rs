@@ -67,7 +67,7 @@ pub fn read_protocol_version(envelope: &crate::BusEnvelope) -> Option<u32> {
     envelope.header(PROTOCOL_VERSION_HEADER)?.parse().ok()
 }
 
-/// Read and judge the optional deadline announced by an envelope.
+/// Read and judge the deadline announced by an envelope.
 ///
 /// `now` is supplied by the caller rather than read here, so the judgement
 /// is a pure function of its inputs and can be tested without touching the
@@ -79,7 +79,9 @@ pub fn read_deadline(
     now: std::time::SystemTime,
 ) -> crate::deadline::DeadlineReading {
     let Some(raw) = envelope.header(DEADLINE_HEADER) else {
-        return crate::deadline::DeadlineReading::Absent;
+        return crate::deadline::DeadlineReading::Invalid(
+            crate::deadline::DeadlineViolation::Missing,
+        );
     };
     match raw.parse::<crate::deadline::Deadline>() {
         Ok(deadline) => deadline.anchor(now),
@@ -195,12 +197,12 @@ mod tests {
     }
 
     #[test]
-    fn an_envelope_without_a_deadline_header_reads_as_absent() {
+    fn a_request_without_a_deadline_header_reads_as_missing() {
         let envelope = request_envelope();
 
         assert_eq!(
             read_deadline(&envelope, SystemTime::UNIX_EPOCH),
-            DeadlineReading::Absent
+            DeadlineReading::Invalid(DeadlineViolation::Missing)
         );
     }
 

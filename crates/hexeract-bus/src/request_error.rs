@@ -80,6 +80,15 @@ pub enum RequestError {
         /// How many deliveries bearing this call's identity were refused.
         rejected_deliveries: u32,
     },
+    /// The call's timeout exceeds the deadline horizon a responder enforces;
+    /// nothing was registered or published.
+    #[error("timeout {timeout:?} exceeds the deadline horizon {horizon:?}")]
+    TimeoutBeyondHorizon {
+        /// The timeout the call asked for.
+        timeout: Duration,
+        /// The longest timeout a responder accepts.
+        horizon: Duration,
+    },
     /// The client reached its in-flight capacity.
     ///
     /// The registry refuses the call immediately rather than waiting for a

@@ -698,7 +698,7 @@ impl<T: Transport> RequestClient<T> {
         // the pre-deadline behaviour for that call instead of clamping it,
         // which would make a responder refuse work its caller is still
         // genuinely waiting for.
-        if let Some(deadline) = Deadline::within_horizon(timeout) {
+        if let Ok(deadline) = Deadline::within_horizon(timeout) {
             envelope.insert_protocol_header(DEADLINE_HEADER, deadline.to_string());
         }
         let publication = self.inner.publication_lifecycle.admit()?;
@@ -973,6 +973,10 @@ mod tests {
                 .unwrap()
                 .last()
                 .map(|(routing_key, _)| routing_key.clone())
+        }
+
+        fn published_count(&self) -> usize {
+            self.published.lock().unwrap().len()
         }
     }
 
@@ -1657,6 +1661,80 @@ mod tests {
             .await
             .expect_err("no reply arrived before the caller's own local timeout");
         assert!(matches!(error, RequestError::Timeout { elapsed, .. } if elapsed == timeout));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_beyond_the_horizon_is_refused_before_anything_is_registered_or_published() {
+        let transport = Arc::new(CapturingTransport::default());
+        let registry = Arc::new(RequestRegistry::default());
+        let client = client(Arc::clone(&transport), Arc::clone(&registry));
+        let timeout = crate::MAX_DEADLINE_HORIZON + Duration::from_millis(1);
+
+        let error = client
+            .request_with(Ping { seq: 1 }, RequestOptions::new().with_timeout(timeout))
+            .await
+            .expect_err("a timeout beyond the horizon must be refused");
+
+        assert!(
+            matches!(
+                error,
+                RequestError::TimeoutBeyondHorizon { timeout: refused, horizon }
+                    if refused == timeout && horizon == crate::MAX_DEADLINE_HORIZON
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(transport.published_count(), 0, "nothing may be published");
+        assert_eq!(registry.len(), 0, "nothing may be registered");
+        assert_eq!(client.counters().in_flight, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_default_timeout_beyond_the_horizon_is_refused_on_every_call() {
+        let transport = Arc::new(CapturingTransport::default());
+        let registry = Arc::new(RequestRegistry::default());
+        let client = RequestClient::new(
+            Arc::clone(&transport),
+            Arc::clone(&registry),
+            Arc::new(Mutex::new(ReplyInboxState::Ready("reply.inbox".to_owned()))),
+            crate::MAX_DEADLINE_HORIZON + Duration::from_secs(1),
+            RequestClientSupervisor::detached(CancellationToken::new()),
+        );
+
+        for seq in 0..2 {
+            let error = client
+                .request(Ping { seq })
+                .await
+                .expect_err("a default timeout beyond the horizon must be refused");
+            assert!(
+                matches!(error, RequestError::TimeoutBeyondHorizon { .. }),
+                "call {seq} got {error:?}"
+            );
+        }
+        assert_eq!(transport.published_count(), 0);
+        assert_eq!(registry.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_exactly_on_the_horizon_publishes_a_deadline() {
+        let transport = Arc::new(CapturingTransport::default());
+        let registry = Arc::new(RequestRegistry::default());
+        let client = client(Arc::clone(&transport), Arc::clone(&registry));
+
+        let request_fut = client.request_with(
+            Ping { seq: 1 },
+            RequestOptions::new().with_timeout(crate::MAX_DEADLINE_HORIZON),
+        );
+        tokio::pin!(request_fut);
+        tokio::select! {
+            _ = &mut request_fut => panic!("should still be pending"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+
+        let published = transport.last_published().expect("a request was published");
+        assert!(
+            published.header(DEADLINE_HEADER).is_some(),
+            "a timeout exactly on the horizon must still carry a deadline"
+        );
     }
 
     #[tokio::test]

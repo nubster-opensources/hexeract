@@ -115,6 +115,7 @@ pub use deadline::Deadline;
 pub use deadline::DeadlineReading;
 pub use deadline::DeadlineViolation;
 pub use deadline::LocalDeadline;
+pub use deadline::MAX_DEADLINE_HORIZON;
 pub use envelope::BusEnvelope;
 pub use envelope_security::error::EnvelopeSecurityError;
 pub use envelope_security::error::IdentityKind;

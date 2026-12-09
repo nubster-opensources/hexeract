@@ -1962,3 +1962,81 @@ async fn counters_rest_correctly_after_a_forced_reconnect_and_a_fresh_successful
     cancel.cancel();
     let _ = worker_handle.await;
 }
+
+/// A request that is authentically signed but carries no deadline header is
+/// refused by a real responder: it gets a `Malformed` error reply, the
+/// handler never runs, and the `invalid_deadline` counter advances.
+///
+/// The request goes through a signing transport's raw `publish_envelope`, not
+/// through `RequestClient`, since the client itself never publishes without a
+/// deadline.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_signed_request_without_a_deadline_gets_a_malformed_reply_from_a_real_responder() {
+    let broker = harness::start_rabbitmq().await;
+    let cancel = CancellationToken::new();
+    let queue = "tests.ping.no_deadline";
+    declare_ping_queue(broker.uri(), queue).await;
+
+    let ran = harness::CallCounter::new();
+    let counters = ResponderCounters::default();
+    let responder_transport = Arc::new(RabbitMqTransport::new(broker.uri()).await.unwrap());
+    let worker = RabbitMqWorkerBuilder::new(
+        RabbitMqConnection::connect_with_config(broker.uri(), &fast_retry_config())
+            .await
+            .unwrap(),
+    )
+    .queue(queue)
+    .register_request_handler_with_counters::<Ping, _>(
+        RecordingEcho { ran: ran.clone() },
+        Arc::clone(&responder_transport),
+        counters.clone(),
+    )
+    .build()
+    .unwrap();
+    let worker_cancel = cancel.clone();
+    let worker_handle = tokio::spawn(async move { worker.run(worker_cancel).await });
+
+    let signing_keys: Arc<dyn SigningKeySource> = Arc::new(
+        StaticKeySource::builder()
+            .with_signing_key(
+                KeyId::new("2026-12").expect("valid key id"),
+                SigningKeyHandle::from(SigningKey::from_bytes(&[12; 32])),
+            )
+            .build(),
+    );
+    let security = Arc::new(OutboundEnvelopeSecurity::new(
+        Issuer::new("tests-caller").expect("valid issuer"),
+        Audience::new("tests-responder").expect("valid audience"),
+        signing_keys,
+    ));
+    let signing_transport = RabbitMqTransport::new_with_config(
+        broker.uri(),
+        &RabbitMqTransportConfig::default().with_outbound_envelope_security(security),
+    )
+    .await
+    .unwrap();
+
+    let probe_connection = RabbitMqConnection::connect(broker.uri()).await.unwrap();
+    let probe_channel = probe_connection.create_channel().await.unwrap();
+    let inbox = declare_probe_inbox(&probe_channel).await;
+
+    signing_transport
+        .publish_envelope(queue, &ping_request(&inbox, 21))
+        .await
+        .expect("the signed request must be accepted by the broker");
+
+    let reply = wait_for_request_on(&probe_channel, &inbox).await;
+    let payload: RemoteErrorPayload =
+        serde_json::from_slice(&reply.data).expect("an error reply must carry a remote error");
+    assert_eq!(payload.error_type, RemoteErrorType::Malformed);
+    assert_eq!(counters.snapshot().invalid_deadline, 1);
+    assert_eq!(
+        ran.count(),
+        0,
+        "a request without a deadline must never reach the handler"
+    );
+
+    cancel.cancel();
+    let _ = worker_handle.await;
+}

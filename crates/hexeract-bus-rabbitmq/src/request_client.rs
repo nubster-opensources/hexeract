@@ -1437,4 +1437,28 @@ mod tests {
             "an unresponsive close must give up at its configured bound"
         );
     }
+
+    /// The refusal must precede the connection: a URI that never answers
+    /// proves it, since reaching the network would either fail with a
+    /// transient connection error or hang.
+    #[tokio::test]
+    async fn a_default_timeout_beyond_the_horizon_is_refused_before_any_socket_opens() {
+        let beyond = hexeract_bus::MAX_DEADLINE_HORIZON + Duration::from_secs(1);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_request_client("amqp://127.0.0.1:1", beyond, CancellationToken::new()),
+        )
+        .await;
+
+        let error = outcome
+            .expect("the refusal must come back before any connection attempt could finish")
+            .err()
+            .expect("a default timeout beyond the horizon must be refused");
+        assert_eq!(
+            error.is_retryable_connection(),
+            Some(false),
+            "the refusal must be a permanent connection error, got {error:?}"
+        );
+    }
 }

@@ -27,7 +27,8 @@ pub(crate) enum RequestOutcome {
     /// See [`TransportCause`] for which of the three sites.
     TransportFailed,
     /// The client refused the call before anything was published:
-    /// [`RequestError::AtCapacity`], [`RequestError::Closed`], or a
+    /// [`RequestError::AtCapacity`], [`RequestError::Closed`],
+    /// [`RequestError::TimeoutBeyondHorizon`], or a
     /// [`crate::ProtocolViolation::IdentityCollision`].
     Refused,
     /// Shutdown began after the request was admitted for publication, so
@@ -56,10 +57,13 @@ impl RequestOutcome {
             Err(RequestError::Timeout { .. }) => Self::TimedOut,
             Err(RequestError::Remote { .. }) => Self::RemoteFailed,
             Err(RequestError::Transport(_)) => Self::TransportFailed,
-            Err(RequestError::AtCapacity | RequestError::Closed | RequestError::Encode(_)) => {
-                Self::Refused
-            }
-            Err(RequestError::Protocol(ProtocolViolation::IdentityCollision)) => Self::Refused,
+            Err(
+                RequestError::AtCapacity
+                | RequestError::Closed
+                | RequestError::Encode(_)
+                | RequestError::TimeoutBeyondHorizon { .. }
+                | RequestError::Protocol(ProtocolViolation::IdentityCollision),
+            ) => Self::Refused,
             Err(RequestError::PublicationUnknown) => Self::PublicationUnknown,
             Err(RequestError::Protocol(_) | RequestError::Decode(_)) => Self::InvalidReply,
         }
