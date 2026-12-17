@@ -1,11 +1,14 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use hexeract_core::CorrelationId;
 use hexeract_core::HandlerContext;
 use hexeract_core::MessageId;
@@ -387,6 +390,23 @@ impl OutboxWorkerConfig {
 /// of the store and a registry mapping `event_type` to its
 /// [`ErasedHandler`], then [`Self::run`] returns a boxed future that
 /// polls until cancelled.
+///
+/// # Panics in handlers
+///
+/// A panicking handler does not end the worker. Each dispatch is wrapped in
+/// [`catch_unwind`](futures_util::FutureExt::catch_unwind), inside the
+/// dispatch timeout, and the panic is recorded as a failed attempt carrying
+/// [`OutboxError::HandlerPanicked`]. The envelope is then retried with
+/// backoff or dead-lettered like any other failure, and the rest of the
+/// claimed batch is still dispatched. The panic message is kept when the
+/// payload is a `&str` or a `String`; any other payload type is reported as
+/// `unknown panic payload`.
+///
+/// The future is wrapped in `AssertUnwindSafe`, which is an assertion and not
+/// a proof: state shared between handlers and left inconsistent by a panic
+/// stays inconsistent. Under `panic = "abort"`, a choice made by the
+/// downstream binary, `catch_unwind` captures nothing and the process
+/// terminates.
 pub struct OutboxWorker<S>
 where
     S: OutboxStore,
@@ -702,10 +722,27 @@ where
         // stall the worker forever (#229). The cancellation token is signalled
         // first so a cooperative handler can unwind before the future is
         // dropped.
-        match tokio::time::timeout(self.config.dispatch_timeout, handler.handle(envelope, &ctx))
-            .await
-        {
-            Ok(result) => result,
+        //
+        // The handler future is wrapped in `catch_unwind` inside the timeout so
+        // a panic is converted into a failed attempt instead of unwinding
+        // through the worker task.
+        let guarded = AssertUnwindSafe(handler.handle(envelope, &ctx)).catch_unwind();
+        match tokio::time::timeout(self.config.dispatch_timeout, guarded).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(payload)) => {
+                let message = panic_message(&*payload);
+                tracing::error!(
+                    event_id = %envelope.event_id,
+                    event_type = %envelope.event_type,
+                    panic = %message,
+                    "outbox handler panicked"
+                );
+                Err(OutboxError::HandlerPanicked {
+                    event_id: envelope.event_id,
+                    event_type: envelope.event_type.clone(),
+                    message,
+                })
+            }
             Err(_elapsed) => {
                 ctx.cancellation.cancel();
                 Err(OutboxError::DispatchTimeout {
@@ -734,6 +771,22 @@ fn warn_lease_lost(envelope: &OutboxEnvelope, settlement: &'static str) {
         settlement,
         "outbox settlement not applied: the lease was lost to a newer owner"
     );
+}
+
+/// Recovers a human-readable message from a caught panic payload.
+///
+/// A panic payload is `&str` for a literal `panic!("...")` and `String` for a
+/// formatted one. Anything else, such as a `panic_any` of an arbitrary type,
+/// has no printable form and yields a fixed placeholder rather than a debug
+/// rendering of unknown data.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -1643,6 +1696,221 @@ mod tests {
             store.delivered.lock().unwrap().is_empty(),
             "a timed-out envelope must not be marked delivered"
         );
+    }
+
+    /// Handler that panics for one poisonous user and records every other.
+    struct PanickingHandler {
+        poisonous_user_id: Uuid,
+        should_panic_with_formatted_message: bool,
+        seen: Arc<Mutex<Vec<Uuid>>>,
+    }
+
+    impl PanickingHandler {
+        fn literal(poisonous_user_id: Uuid) -> Self {
+            Self {
+                poisonous_user_id,
+                should_panic_with_formatted_message: false,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn formatted(poisonous_user_id: Uuid) -> Self {
+            Self {
+                should_panic_with_formatted_message: true,
+                ..Self::literal(poisonous_user_id)
+            }
+        }
+    }
+
+    impl Handler<UserRegistered> for PanickingHandler {
+        type Error = OutboxError;
+        async fn handle(
+            &self,
+            event: UserRegistered,
+            _ctx: &HandlerContext,
+        ) -> Result<(), Self::Error> {
+            if event.user_id == self.poisonous_user_id {
+                if self.should_panic_with_formatted_message {
+                    std::panic::panic_any(format!("boom {}", 42));
+                }
+                panic!("poisonous event");
+            }
+            self.seen.lock().unwrap().push(event.user_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_keeps_running_after_a_handler_panics() {
+        let poisonous = Uuid::from_u128(1);
+        let store = MockStore::new(vec![fresh_envelope(poisonous)]);
+        let handler: Arc<dyn ErasedHandler> =
+            Arc::new(TypedHandler::new(PanickingHandler::literal(poisonous)));
+        let registry = registry_with(vec![handler]);
+
+        let config = OutboxWorkerConfig {
+            batch_size: 1,
+            ..OutboxWorkerConfig::default()
+        };
+        let worker = OutboxWorker::new(store.clone(), registry, config);
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(worker.run(cancel.clone()));
+
+        // The second cycle only happens if the worker survived the panic.
+        store.await_polls(2).await;
+        assert!(
+            !join.is_finished(),
+            "a panicking handler must not end the worker task"
+        );
+        cancel.cancel();
+        join.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_records_a_literal_handler_panic_as_a_failed_attempt() {
+        let poisonous = Uuid::from_u128(1);
+        let envelope = fresh_envelope(poisonous);
+        let event_id = envelope.event_id;
+        let store = MockStore::new(vec![envelope]);
+        let handler: Arc<dyn ErasedHandler> =
+            Arc::new(TypedHandler::new(PanickingHandler::literal(poisonous)));
+        let registry = registry_with(vec![handler]);
+
+        let config = OutboxWorkerConfig {
+            batch_size: 1,
+            ..OutboxWorkerConfig::default()
+        };
+        let worker = OutboxWorker::new(store.clone(), registry, config);
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(worker.run(cancel.clone()));
+
+        store.await_polls(2).await;
+        cancel.cancel();
+        join.await.unwrap().unwrap();
+
+        let failed = store.failed.lock().unwrap();
+        assert_eq!(failed.len(), 1, "the panic must be recorded once");
+        assert_eq!(failed[0].0, event_id);
+        assert!(
+            failed[0].1.contains("poisonous event"),
+            "failure must carry the panic message, got {:?}",
+            failed[0].1
+        );
+        assert!(store.delivered.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_records_a_formatted_handler_panic_as_a_failed_attempt() {
+        let poisonous = Uuid::from_u128(1);
+        let envelope = fresh_envelope(poisonous);
+        let event_id = envelope.event_id;
+        let store = MockStore::new(vec![envelope]);
+        let handler: Arc<dyn ErasedHandler> =
+            Arc::new(TypedHandler::new(PanickingHandler::formatted(poisonous)));
+        let registry = registry_with(vec![handler]);
+
+        let config = OutboxWorkerConfig {
+            batch_size: 1,
+            ..OutboxWorkerConfig::default()
+        };
+        let worker = OutboxWorker::new(store.clone(), registry, config);
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(worker.run(cancel.clone()));
+
+        store.await_polls(2).await;
+        cancel.cancel();
+        join.await.unwrap().unwrap();
+
+        let failed = store.failed.lock().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, event_id);
+        assert!(
+            failed[0].1.contains("boom 42"),
+            "failure must carry the formatted panic message, got {:?}",
+            failed[0].1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_still_delivers_the_rest_of_the_batch_after_a_handler_panics() {
+        let poisonous = Uuid::from_u128(1);
+        let healthy = Uuid::from_u128(2);
+        let first = fresh_envelope(poisonous);
+        let second = fresh_envelope(healthy);
+        let first_id = first.event_id;
+        let second_id = second.event_id;
+        let store = MockStore::new(vec![first, second]);
+        let panicking = PanickingHandler::literal(poisonous);
+        let seen = Arc::clone(&panicking.seen);
+        let handler: Arc<dyn ErasedHandler> = Arc::new(TypedHandler::new(panicking));
+        let registry = registry_with(vec![handler]);
+
+        let config = OutboxWorkerConfig {
+            batch_size: 2,
+            ..OutboxWorkerConfig::default()
+        };
+        let worker = OutboxWorker::new(store.clone(), registry, config);
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(worker.run(cancel.clone()));
+
+        store.await_polls(2).await;
+        cancel.cancel();
+        join.await.unwrap().unwrap();
+
+        assert_eq!(seen.lock().unwrap().as_slice(), &[healthy]);
+        assert_eq!(
+            store.delivered.lock().unwrap().as_slice(),
+            &[second_id],
+            "the healthy envelope must be delivered in the same cycle"
+        );
+        let failed = store.failed.lock().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, first_id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_dead_letters_a_panicking_envelope_at_its_last_attempt() {
+        let poisonous = Uuid::from_u128(1);
+        let envelope = fresh_envelope(poisonous);
+        let event_id = envelope.event_id;
+        let store = MockStore::new(vec![envelope]);
+        let handler: Arc<dyn ErasedHandler> =
+            Arc::new(TypedHandler::new(PanickingHandler::literal(poisonous)));
+        let registry = registry_with(vec![handler]);
+
+        let config = OutboxWorkerConfig {
+            max_attempts: 1,
+            batch_size: 1,
+            ..OutboxWorkerConfig::default()
+        };
+        let worker = OutboxWorker::new(store.clone(), registry, config);
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(worker.run(cancel.clone()));
+
+        store.await_polls(2).await;
+        cancel.cancel();
+        join.await.unwrap().unwrap();
+
+        assert_eq!(store.failed.lock().unwrap().len(), 1);
+        assert_eq!(store.dead_lettered.lock().unwrap().as_slice(), &[event_id]);
+    }
+
+    #[test]
+    fn panic_message_extracts_a_str_payload() {
+        let payload: Box<dyn Any + Send> = Box::new("static boom");
+        assert_eq!(panic_message(&*payload), "static boom");
+    }
+
+    #[test]
+    fn panic_message_extracts_a_string_payload() {
+        let payload: Box<dyn Any + Send> = Box::new(String::from("formatted boom"));
+        assert_eq!(panic_message(&*payload), "formatted boom");
+    }
+
+    #[test]
+    fn panic_message_falls_back_for_a_non_string_payload() {
+        let payload: Box<dyn Any + Send> = Box::new(7_u32);
+        assert_eq!(panic_message(&*payload), "unknown panic payload");
     }
 
     #[tokio::test(start_paused = true)]
