@@ -124,6 +124,7 @@ pub struct PgOutboxStore {
     pool: PgPool,
     table_name: Arc<str>,
     poll_sql: Arc<str>,
+    poll_exhausted_sql: Arc<str>,
     mark_delivered_sql: Arc<str>,
     mark_failed_sql: Arc<str>,
     dead_letter: Option<Arc<DeadLetterSql>>,
@@ -143,12 +144,14 @@ impl PgOutboxStore {
         let table_name = table_name.into();
         validate_table_name(&table_name)?;
         let poll_sql = DIALECT.poll_sql(&table_name);
+        let poll_exhausted_sql = DIALECT.poll_exhausted_sql(&table_name);
         let mark_delivered_sql = DIALECT.mark_delivered_sql(&table_name);
         let mark_failed_sql = DIALECT.mark_failed_sql(&table_name);
         Ok(Self {
             pool,
             table_name: Arc::from(table_name),
             poll_sql: Arc::from(poll_sql),
+            poll_exhausted_sql: Arc::from(poll_exhausted_sql),
             mark_delivered_sql: Arc::from(mark_delivered_sql),
             mark_failed_sql: Arc::from(mark_failed_sql),
             dead_letter: None,
@@ -237,6 +240,46 @@ impl OutboxStore for PgOutboxStore {
         Ok(envelopes)
     }
 
+    async fn poll_exhausted<'a>(
+        &self,
+        tx: &mut Self::Tx<'a>,
+        limit: usize,
+        max_attempts: u32,
+    ) -> Result<Vec<OutboxEnvelope>, OutboxError> {
+        // Without a dead-letter table an exhausted row stays in the main table
+        // by design, and dead-lettering it is a no-op: sweeping it would read
+        // and report the same row on every cycle.
+        if self.dead_letter.is_none() {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let max = i32::try_from(max_attempts).unwrap_or(i32::MAX);
+        let rows = sqlx::query(AssertSqlSafe(self.poll_exhausted_sql.clone()))
+            .bind(max)
+            .bind(limit)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(database_error)?;
+
+        let mut envelopes = Vec::with_capacity(rows.len());
+        for row in rows {
+            // Same isolation as `poll`: one undecodable row is logged and
+            // skipped so it cannot block the rest of the sweep (#214).
+            match decode_pg_row(&row) {
+                Ok(envelope) => envelopes.push(envelope),
+                Err(error) => {
+                    let event_id = row.try_get::<Uuid, _>("event_id").ok();
+                    tracing::error!(
+                        ?event_id,
+                        error = %error,
+                        "skipping undecodable exhausted outbox row; the rest of the sweep continues"
+                    );
+                }
+            }
+        }
+        Ok(envelopes)
+    }
+
     async fn mark_delivered<'a>(
         &self,
         tx: &mut Self::Tx<'a>,
@@ -284,7 +327,7 @@ impl OutboxStore for PgOutboxStore {
         &self,
         tx: &mut Self::Tx<'a>,
         event_id: Uuid,
-        _error: &str,
+        error: &str,
         claimed_attempt: u32,
     ) -> Result<bool, OutboxError> {
         let Some(dlq) = &self.dead_letter else {
@@ -296,6 +339,7 @@ impl OutboxStore for PgOutboxStore {
         // is carried by the delete alone, and the copy is undone with it.
         let mut savepoint = (&mut *tx).begin().await.map_err(database_error)?;
         sqlx::query(AssertSqlSafe(dlq.insert_sql.clone()))
+            .bind(error)
             .bind(event_id)
             .execute(&mut *savepoint)
             .await
