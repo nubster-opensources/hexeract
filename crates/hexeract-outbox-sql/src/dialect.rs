@@ -269,6 +269,23 @@ impl Dialect {
 
     /// `SELECT ... WHERE delivered_at IS NULL ... [FOR UPDATE SKIP LOCKED]`.
     pub(crate) fn poll_sql(self, table: &str) -> String {
+        self.poll_statement(table, "<")
+    }
+
+    /// Same shape as [`Self::poll_sql`], selecting the rows it excludes:
+    /// undelivered rows whose `attempts` reached the bound (parameter 1) and
+    /// whose lease has expired, oldest first, at most parameter 2 of them.
+    ///
+    /// Such a row had its final attempt claimed and was never settled, for
+    /// instance because the worker died. The ordinary poll never reads it
+    /// again, so this is how it is found to be dead-lettered.
+    pub(crate) fn poll_exhausted_sql(self, table: &str) -> String {
+        self.poll_statement(table, ">=")
+    }
+
+    /// Shared body of the two poll statements; `attempts_comparison` selects
+    /// the rows still under the bound (`<`) or at or past it (`>=`).
+    fn poll_statement(self, table: &str, attempts_comparison: &str) -> String {
         let qtable = self.quote_identifier(table);
         let max_attempts = self.placeholder(1);
         let limit = self.placeholder(2);
@@ -283,7 +300,7 @@ impl Dialect {
                     attempts, last_error, next_retry_at \
              FROM {qtable} \
              WHERE delivered_at IS NULL \
-               AND attempts < {max_attempts} \
+               AND attempts {attempts_comparison} {max_attempts} \
                AND (next_retry_at IS NULL OR next_retry_at <= {now}) \
              ORDER BY id \
              LIMIT {limit}{lock}"
@@ -438,14 +455,22 @@ impl Dialect {
     /// Copies a row from the main outbox table into the dead-letter table.
     /// `exhausted_at` is not listed and gets its `DEFAULT` value (`NOW()` or
     /// equivalent). Called inside the same transaction as `mark_failed`.
+    ///
+    /// The dead-letter `last_error` column is `NOT NULL`, while a row stranded
+    /// on its final attempt may never have recorded a failure: a missing error
+    /// is replaced by the caller's reason (parameter 1) instead of failing the
+    /// copy. Parameter 2 is the event id; the order follows the text, which is
+    /// what positional `?` placeholders bind by.
     pub(crate) fn insert_dead_letter_sql(self, main: &str, dlq: &str) -> String {
         let qmain = self.quote_identifier(main);
         let qdlq = self.quote_identifier(dlq);
-        let event_id = self.placeholder(1);
+        let reason = self.placeholder(1);
+        let event_id = self.placeholder(2);
         format!(
             "INSERT INTO {qdlq} \
              (event_id, event_type, payload, subject_id, created_at, attempts, last_error) \
-             SELECT event_id, event_type, payload, subject_id, created_at, attempts, last_error \
+             SELECT event_id, event_type, payload, subject_id, created_at, attempts, \
+                    COALESCE(last_error, {reason}) \
              FROM {qmain} \
              WHERE event_id = {event_id}"
         )
@@ -633,6 +658,48 @@ mod tests {
         assert!(sql.contains('?'));
         assert!(!sql.contains("FOR UPDATE SKIP LOCKED"));
         assert!(sql.contains("strftime"));
+    }
+
+    #[test]
+    fn postgres_poll_exhausted_sql_selects_expired_exhausted_rows_and_locks_them() {
+        let sql = Dialect::Postgres.poll_exhausted_sql("audit_outbox");
+        assert!(sql.contains("FROM \"audit_outbox\""));
+        assert!(sql.contains("delivered_at IS NULL"));
+        assert!(sql.contains("attempts >= $1"));
+        assert!(!sql.contains("attempts < "));
+        assert!(sql.contains("next_retry_at IS NULL OR next_retry_at <= NOW()"));
+        assert!(sql.contains("ORDER BY id"));
+        assert!(sql.contains("LIMIT $2"));
+        assert!(sql.contains("FOR UPDATE SKIP LOCKED"));
+    }
+
+    #[test]
+    fn mysql_poll_exhausted_sql_locks_rows_with_question_marks() {
+        let sql = Dialect::MySql.poll_exhausted_sql("audit_outbox");
+        assert!(sql.contains("FROM `audit_outbox`"));
+        assert!(sql.contains("attempts >= ?"));
+        assert!(sql.contains("UTC_TIMESTAMP(6)"));
+        assert!(sql.contains("FOR UPDATE SKIP LOCKED"));
+    }
+
+    #[test]
+    fn sqlite_poll_exhausted_sql_omits_skip_locked() {
+        let sql = Dialect::Sqlite.poll_exhausted_sql("audit_outbox");
+        assert!(sql.contains("FROM \"audit_outbox\""));
+        assert!(sql.contains("attempts >= ?"));
+        assert!(sql.contains("strftime"));
+        assert!(!sql.contains("FOR UPDATE SKIP LOCKED"));
+    }
+
+    #[test]
+    fn insert_dead_letter_sql_substitutes_the_caller_reason_for_a_missing_last_error() {
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let sql = dialect.insert_dead_letter_sql("audit_outbox", "audit_dead_letter");
+            assert!(
+                sql.contains(&format!("COALESCE(last_error, {})", dialect.placeholder(1))),
+                "{dialect:?} must not copy a NULL into the NOT NULL column: {sql}"
+            );
+        }
     }
 
     #[test]
