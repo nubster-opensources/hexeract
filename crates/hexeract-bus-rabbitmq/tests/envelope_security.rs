@@ -595,6 +595,7 @@ async fn a_signed_envelope_survives_a_real_broker_round_trip() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::default(),
@@ -633,6 +634,7 @@ async fn a_tampered_payload_never_reaches_the_handler() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::clone(&received),
@@ -698,6 +700,7 @@ async fn an_envelope_signed_for_another_audience_is_rejected() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::clone(&received),
@@ -748,6 +751,7 @@ async fn an_envelope_published_on_another_routing_key_is_rejected() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::clone(&received),
@@ -810,6 +814,7 @@ async fn an_unsigned_envelope_is_rejected_when_the_policy_requires_one() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::clone(&received),
@@ -861,6 +866,7 @@ async fn an_unsigned_envelope_is_accepted_under_the_named_derogation() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security_allowing_unsigned())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::clone(&received),
@@ -964,6 +970,7 @@ async fn an_unknown_key_triggers_exactly_one_refresh_for_twenty_envelopes() {
             .queue(queue_name)
             .dead_letter_routing_key(dead_letter_queue)
             .envelope_security(security)
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: attempts.clone(),
                 received: Arc::default(),
@@ -1012,6 +1019,7 @@ async fn a_rejected_envelope_lands_in_the_dead_letter_queue_without_its_headers(
             .queue(queue_name)
             .dead_letter_routing_key(dead_letter_queue)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::default(),
@@ -1119,6 +1127,7 @@ async fn a_handler_learns_which_issuer_signed_the_message_it_received() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::default(),
@@ -1173,6 +1182,7 @@ async fn a_handler_learns_the_second_issuer_that_signed_a_message() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security_trusting_both_issuers())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(RecordingHandler {
                 seen: seen.clone(),
                 received: Arc::default(),
@@ -1216,6 +1226,7 @@ async fn a_waived_unsigned_envelope_is_reported_as_waived_not_unenforced() {
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security_allowing_unsigned())
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(AuthenticationRecordingHandler {
                 seen: seen.clone(),
                 observed_authentication: Arc::clone(&observed_authentication),
@@ -1556,6 +1567,7 @@ async fn a_request_handler_learns_which_issuer_signed_the_request_it_received() 
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_request_handler::<Ping, _>(
                 Echo {
                     observed_issuer: Arc::clone(&observed_issuer),
@@ -1623,6 +1635,7 @@ async fn a_client_built_without_outbound_security_sends_a_request_the_responder_
         RabbitMqWorkerBuilder::new(RabbitMqConnection::connect(broker.uri()).await.unwrap())
             .queue(queue_name)
             .envelope_security(inbound_security())
+            .max_attempts(1)
             .register_request_handler::<Ping, _>(
                 Echo {
                     observed_issuer: Arc::clone(&observed_issuer),
@@ -1843,8 +1856,9 @@ async fn a_caller_without_envelope_security_reports_nothing_enforced() {
 /// fail is a real, uninjected reply publication failure: a
 /// `reply_to` of the form `amq.gen-<uuid>` names no queue, so the
 /// responder's mandatory reply publication comes back
-/// `BusError::Unroutable`. `#514` already refuses `max_attempts` above `1`
-/// once the inbound policy is [`hexeract_bus::VerificationPolicy::Required`],
+/// `BusError::Unroutable`. `RabbitMqWorkerBuilder::build` refuses
+/// `max_attempts` above `1` for any worker with envelope security under
+/// `AckMode::Manual` (#668, until #514 lets a signed delivery be retried),
 /// so a single failure exhausts the retry budget immediately, and the
 /// handler must have run exactly once.
 ///

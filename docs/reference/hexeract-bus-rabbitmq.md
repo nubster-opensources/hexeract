@@ -233,7 +233,7 @@ see the [production checklist](../operations/production-checklist.md).
 | `.queue(name)` | Mandatory. The queue to consume from. |
 | `.register_handler::<M, _>(handler)` | Register a typed handler per `MESSAGE_TYPE`. Repeated registration replaces silently. |
 | `.ack_mode(AckMode)` | `Manual` (default), `AckOnReceive`, or `Unacknowledged`. |
-| `.max_attempts(n)` | Default 5. |
+| `.max_attempts(n)` | Default 5. Must be 1 when `.envelope_security(..)` is set under `AckMode::Manual`, or `build()` fails: a retried signed delivery cannot pass verification until [#514](https://github.com/nubster-opensources/hexeract/issues/514). |
 | `.prefetch(n)` | Default 16. |
 | `.retry_delay(delay)` | Broker-side delay before a failed delivery is redelivered, enforced by the TTL of the `<queue>.retry` wait queue (default `DEFAULT_RETRY_DELAY`, 5 s, in `hexeract_bus_rabbitmq::worker`). Changing it for an existing wait queue makes the declaration fail with a broker precondition error: delete the `<queue>.retry` queue first. |
 | `.max_payload_bytes(bytes)` | Largest payload the worker accepts (default `DEFAULT_MAX_PAYLOAD_BYTES`, 1 MiB, in `hexeract_bus_rabbitmq::worker`). An oversize delivery is rejected before it is copied or deserialized and follows the poison path. |

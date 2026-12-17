@@ -568,6 +568,7 @@ async fn a_request_whose_user_id_disagrees_with_its_issuer_is_rejected_on_a_real
             .queue(queue)
             .dead_letter_routing_key(dead_letter_queue)
             .envelope_security(inbound)
+            .max_attempts(1)
             .register_request_handler::<Ping, _>(
                 CountingEcho {
                     executions: executions.clone(),

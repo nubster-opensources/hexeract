@@ -104,6 +104,7 @@ let security = Arc::new(InboundEnvelopeSecurity::new(verification_keys, config))
 let worker = RabbitMqWorkerBuilder::new(connection)
     .queue("ledger.commands")
     .envelope_security(security)
+    .max_attempts(1)
     // ... handlers ...
     .build()?;
 ```
