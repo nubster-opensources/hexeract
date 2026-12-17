@@ -569,6 +569,7 @@ async fn a_security_rejection_never_requeues() {
             .queue(queue_name.as_str())
             .ack_mode(ack_mode)
             .envelope_security(Arc::new(required_inbound_security()))
+            .max_attempts(1)
             .register_handler::<OrderPlaced, _>(AlwaysFailingHandler {
                 attempts: Arc::clone(&attempts),
             })
@@ -646,6 +647,7 @@ async fn a_security_rejection_is_dead_lettered_without_its_headers() {
         .queue(queue_name)
         .dead_letter_routing_key(dlr_queue)
         .envelope_security(Arc::new(required_inbound_security()))
+        .max_attempts(1)
         .register_handler::<OrderPlaced, _>(AlwaysFailingHandler {
             attempts: Arc::clone(&attempts),
         })

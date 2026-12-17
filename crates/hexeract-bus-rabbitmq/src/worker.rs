@@ -549,6 +549,9 @@ impl RabbitMqWorkerBuilder {
     }
 
     /// Override the per-delivery `max_attempts` (default [`DEFAULT_MAX_ATTEMPTS`]).
+    ///
+    /// A worker with [`Self::envelope_security`] under [`AckMode::Manual`]
+    /// must set it to 1, or [`Self::build`] fails (#514).
     #[must_use]
     pub fn max_attempts(mut self, n: u32) -> Self {
         self.config.max_attempts = n;
@@ -623,6 +626,11 @@ impl RabbitMqWorkerBuilder {
     /// unsigned delivery is additionally held to the stricter decode rule: a
     /// missing `message_id`, `correlation_id` or timestamp is rejected rather
     /// than minted.
+    ///
+    /// Under [`AckMode::Manual`] it requires `.max_attempts(1)`, or
+    /// [`Self::build`] fails: a delivery retried through the wait queue
+    /// cannot pass verification on redelivery until #514, under either
+    /// policy, since a signed delivery is verified even under the opt-out.
     #[must_use]
     pub fn envelope_security(mut self, security: Arc<InboundEnvelopeSecurity>) -> Self {
         self.config.envelope_security = Some(security);
@@ -668,11 +676,19 @@ impl RabbitMqWorkerBuilder {
     /// # Errors
     ///
     /// Returns [`BusError::Internal`] if [`Self::queue`] was never
-    /// called (a worker without a queue has nothing to consume) or if
-    /// [`Self::max_buffered`] was given zero.
+    /// called (a worker without a queue has nothing to consume), if
+    /// [`Self::max_buffered`] was given zero, or if [`Self::envelope_security`]
+    /// is set under [`AckMode::Manual`] with a `max_attempts` above one (the
+    /// default is [`DEFAULT_MAX_ATTEMPTS`]): a retried signed delivery cannot
+    /// pass verification until #514, so call `.max_attempts(1)`.
     pub fn build(self) -> Result<RabbitMqWorker, BusError> {
         let queue = require_queue(self.queue)?;
         require_positive_bound(self.config.max_buffered)?;
+        require_single_attempt_under_envelope_security(
+            self.config.envelope_security.is_some(),
+            self.config.ack_mode,
+            self.config.max_attempts,
+        )?;
         Ok(RabbitMqWorker {
             connection: self.connection,
             queue,
@@ -711,6 +727,36 @@ fn require_positive_bound(max_buffered: Option<usize>) -> Result<(), BusError> {
              omit the call for a no_ack consumer without a bound"
                 .to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuse delayed retries for a worker that verifies inbound envelopes.
+///
+/// A retried copy goes through the `<queue>.retry` wait queue, where the
+/// broker adds `x-death` headers and changes the routing key: a signed
+/// delivery can no longer pass verification on redelivery and is quarantined
+/// as poison, or dropped without a dead-letter queue (#514). The guard holds
+/// under every [`VerificationPolicy`], since a signed delivery is verified
+/// even under the opt-out, and only under [`AckMode::Manual`], the one mode
+/// that republishes a failed delivery. Twin of `require_queue`, testable
+/// without a broker.
+///
+/// # Errors
+///
+/// Returns [`BusError::Internal`] when envelope security is set, the ack
+/// mode is [`AckMode::Manual`] and `max_attempts` exceeds one.
+fn require_single_attempt_under_envelope_security(
+    has_envelope_security: bool,
+    ack_mode: AckMode,
+    max_attempts: u32,
+) -> Result<(), BusError> {
+    if has_envelope_security && ack_mode == AckMode::Manual && max_attempts > 1 {
+        return Err(BusError::Internal(format!(
+            "RabbitMqWorkerBuilder::envelope_security requires max_attempts(1) under \
+             AckMode::Manual, got {max_attempts}: a retried signed delivery cannot pass \
+             verification and would be quarantined as poison, see #514"
+        )));
     }
     Ok(())
 }
@@ -3080,6 +3126,58 @@ mod tests {
             .expect("criterion 1: a bound of one is the smallest valid bound");
         require_positive_bound(None)
             .expect("criterion 1: an unset bound means unbounded and must be accepted");
+    }
+
+    #[test]
+    fn retries_are_refused_under_envelope_security_in_manual_mode() {
+        let err = require_single_attempt_under_envelope_security(
+            true,
+            AckMode::Manual,
+            DEFAULT_MAX_ATTEMPTS,
+        )
+        .expect_err("a retried signed delivery cannot pass verification until #514");
+
+        let BusError::Internal(message) = &err else {
+            panic!(
+                "a refused configuration is a caller bug and must surface as Internal, got {err:?}"
+            );
+        };
+        assert!(
+            message.contains("max_attempts(1)") && message.contains("#514"),
+            "the refusal must name the fix and the tracking issue, got {message:?}"
+        );
+    }
+
+    #[test]
+    fn two_attempts_are_already_refused_under_envelope_security() {
+        require_single_attempt_under_envelope_security(true, AckMode::Manual, 2)
+            .expect_err("the first retry is the one that fails verification");
+    }
+
+    #[test]
+    fn a_single_attempt_is_accepted_under_envelope_security() {
+        require_single_attempt_under_envelope_security(true, AckMode::Manual, 1)
+            .expect("a single attempt never takes the retry path");
+    }
+
+    #[test]
+    fn retries_are_accepted_without_envelope_security() {
+        require_single_attempt_under_envelope_security(
+            false,
+            AckMode::Manual,
+            DEFAULT_MAX_ATTEMPTS,
+        )
+        .expect("an unverified worker keeps its retry budget");
+    }
+
+    #[test]
+    fn modes_without_retry_are_accepted_under_envelope_security() {
+        for ack_mode in [AckMode::AckOnReceive, AckMode::Unacknowledged] {
+            require_single_attempt_under_envelope_security(true, ack_mode, DEFAULT_MAX_ATTEMPTS)
+                .unwrap_or_else(|err| {
+                    panic!("{ack_mode:?} never republishes, so it must be accepted, got {err:?}")
+                });
+        }
     }
 
     #[test]

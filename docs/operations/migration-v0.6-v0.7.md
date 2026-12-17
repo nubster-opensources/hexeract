@@ -309,6 +309,7 @@ let inbound = Arc::new(InboundEnvelopeSecurity::new(keys, config));
 let worker = RabbitMqWorkerBuilder::new(connection)
     .queue("orders.work")
     .envelope_security(Arc::clone(&inbound))
+    .max_attempts(1)
     .build()?;
 ```
 
