@@ -59,6 +59,34 @@ pub trait OutboxStore: Send + Sync + 'static {
         max_attempts: u32,
     ) -> Result<Vec<OutboxEnvelope>, OutboxError>;
 
+    /// Poll envelopes that exhausted their retry budget without ever being
+    /// settled, locking them via `FOR UPDATE SKIP LOCKED` where the dialect
+    /// supports it.
+    ///
+    /// Returns undelivered envelopes whose `attempts` has reached `max_attempts`
+    /// and whose lease has expired (`next_retry_at` is unset or not in the
+    /// future), oldest first, at most `limit` of them.
+    ///
+    /// Such an envelope is stranded: its final attempt was claimed, then the
+    /// worker died or its settlement transaction rolled back before the row was
+    /// moved to the dead-letter store. [`Self::poll`] never reads it again
+    /// because it excludes `attempts >= max_attempts`, so without this sweep it
+    /// would sit in the main table forever, unreported. The worker calls this
+    /// before each claim phase and dead-letters what it returns.
+    ///
+    /// A backend with no dead-letter store has nowhere to move such an envelope:
+    /// it must return an empty batch, otherwise the same rows would be read and
+    /// reported on every cycle. The default implementation does so, so existing
+    /// implementors compile unchanged.
+    async fn poll_exhausted<'a>(
+        &self,
+        _tx: &mut Self::Tx<'a>,
+        _limit: usize,
+        _max_attempts: u32,
+    ) -> Result<Vec<OutboxEnvelope>, OutboxError> {
+        Ok(Vec::new())
+    }
+
     /// Mark an envelope as successfully delivered, if the caller still owns the
     /// claim.
     ///
@@ -453,6 +481,16 @@ where
     }
 
     async fn poll_cycle(&self, cancel: &CancellationToken) -> Result<usize, OutboxError> {
+        // Phase 0: sweep envelopes stranded on their final attempt. A failure
+        // here is logged and isolated: it must not stop the cycle from
+        // claiming and dispatching what is ready (#231).
+        if let Err(err) = self.sweep_exhausted().await {
+            tracing::error!(
+                error = ?err,
+                "failed to sweep exhausted outbox envelopes; continuing with the claim phase"
+            );
+        }
+
         // Phase 1: claim (short transaction: SQL only, no handler I/O)
         // The FOR UPDATE SKIP LOCKED locks are held only for the SELECT +
         // the claim UPDATE, then released at commit. Competing workers can
@@ -505,6 +543,44 @@ where
         }
 
         Ok(count)
+    }
+
+    /// Move envelopes stranded on their final attempt to the dead-letter store.
+    ///
+    /// An envelope whose last attempt was claimed, but whose worker died or
+    /// whose settlement rolled back, keeps `attempts == max_attempts` with its
+    /// lease expired and is never polled again. This runs in its own short
+    /// transaction. Each move is fenced on the `attempts` value read here, so
+    /// it applies only while the stored counter still equals it.
+    async fn sweep_exhausted(&self) -> Result<(), OutboxError> {
+        let mut client = self.store.acquire().await?;
+        let mut tx = self.store.begin(&mut client).await?;
+        let stranded = self
+            .store
+            .poll_exhausted(&mut tx, self.config.batch_size, self.config.max_attempts)
+            .await?;
+        for envelope in &stranded {
+            let moved = self
+                .store
+                .mark_dead_lettered(
+                    &mut tx,
+                    envelope.event_id,
+                    EXHAUSTED_WITHOUT_SETTLEMENT,
+                    envelope.attempts,
+                )
+                .await?;
+            if moved {
+                tracing::error!(
+                    event_id = %envelope.event_id,
+                    event_type = %envelope.event_type,
+                    attempts = envelope.attempts,
+                    "outbox envelope lease expired on its final attempt without a settlement, moving to dead letter"
+                );
+            } else {
+                warn_lease_lost(envelope, "dead-lettering");
+            }
+        }
+        self.store.commit(tx).await
     }
 
     /// Soft-lease duration covering the worst-case sequential dispatch of a
@@ -641,6 +717,10 @@ where
         }
     }
 }
+
+/// Reason recorded when an envelope is dead-lettered by the exhausted sweep.
+const EXHAUSTED_WITHOUT_SETTLEMENT: &str =
+    "lease expired on the final attempt without a settlement";
 
 /// Report that a settlement was refused because a newer owner holds the
 /// envelope.
@@ -967,6 +1047,12 @@ mod tests {
         dead_lettered: Arc<Mutex<Vec<Uuid>>>,
         claimed: Arc<Mutex<Vec<Uuid>>>,
         fail_claim: Arc<AtomicBool>,
+        /// Envelopes `poll_exhausted` hands back, once, to the worker.
+        exhausted: Arc<Mutex<Vec<OutboxEnvelope>>>,
+        /// When set, `poll_exhausted` returns an error.
+        fail_poll_exhausted: Arc<AtomicBool>,
+        /// `(event_id, claimed_attempt)` pairs received by `mark_dead_lettered`.
+        dead_letter_fences: Arc<Mutex<Vec<(Uuid, u32)>>>,
         /// When set, `mark_delivered` returns an error for this event id once,
         /// simulating a transient ack failure (used to test batch isolation).
         fail_mark_delivered_for: Arc<Mutex<Option<Uuid>>>,
@@ -985,6 +1071,9 @@ mod tests {
                 dead_lettered: Arc::new(Mutex::new(Vec::new())),
                 claimed: Arc::new(Mutex::new(Vec::new())),
                 fail_claim: Arc::new(AtomicBool::new(false)),
+                exhausted: Arc::new(Mutex::new(Vec::new())),
+                fail_poll_exhausted: Arc::new(AtomicBool::new(false)),
+                dead_letter_fences: Arc::new(Mutex::new(Vec::new())),
                 fail_mark_delivered_for: Arc::new(Mutex::new(None)),
                 polls: Arc::new(AtomicUsize::new(0)),
                 polled: Arc::new(Notify::new()),
@@ -1099,14 +1188,32 @@ mod tests {
             Ok(true)
         }
 
+        async fn poll_exhausted<'a>(
+            &self,
+            _tx: &mut Self::Tx<'a>,
+            limit: usize,
+            _max_attempts: u32,
+        ) -> Result<Vec<OutboxEnvelope>, OutboxError> {
+            if self.fail_poll_exhausted.load(Ordering::Relaxed) {
+                return Err(OutboxError::Internal("sweep failed".into()));
+            }
+            let mut exhausted = self.exhausted.lock().unwrap();
+            let take = limit.min(exhausted.len());
+            Ok(exhausted.drain(..take).collect())
+        }
+
         async fn mark_dead_lettered<'a>(
             &self,
             _tx: &mut Self::Tx<'a>,
             event_id: Uuid,
             _error: &str,
-            _claimed_attempt: u32,
+            claimed_attempt: u32,
         ) -> Result<bool, OutboxError> {
             self.dead_lettered.lock().unwrap().push(event_id);
+            self.dead_letter_fences
+                .lock()
+                .unwrap()
+                .push((event_id, claimed_attempt));
             Ok(true)
         }
 
@@ -1357,6 +1464,65 @@ mod tests {
         assert!(
             store.claimed.lock().unwrap().is_empty(),
             "claim ids must not be recorded when claim returns an error"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_cycle_dead_letters_envelopes_that_exhausted_their_budget_without_settlement() {
+        let mut stranded = fresh_envelope(Uuid::from_u128(1));
+        stranded.attempts = 3;
+        let stranded_id = stranded.event_id;
+        let store = MockStore::new(Vec::new());
+        store.exhausted.lock().unwrap().push(stranded);
+
+        let config = OutboxWorkerConfig {
+            max_attempts: 3,
+            ..OutboxWorkerConfig::default()
+        };
+        let worker = OutboxWorker::new(store.clone(), HashMap::new(), config);
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(worker.run(cancel.clone()));
+
+        store.await_polls(2).await;
+        cancel.cancel();
+        join.await.unwrap().unwrap();
+
+        assert_eq!(
+            store.dead_letter_fences.lock().unwrap().as_slice(),
+            &[(stranded_id, 3)],
+            "the stranded envelope must be dead-lettered, fenced on the attempts it was read at"
+        );
+        assert!(
+            store.failed.lock().unwrap().is_empty(),
+            "the sweep must not record a failure: no attempt is consumed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_cycle_still_dispatches_claimable_envelopes_when_the_exhausted_sweep_fails() {
+        let envelope = fresh_envelope(Uuid::from_u128(1));
+        let event_id = envelope.event_id;
+        let store = MockStore::new(vec![envelope]);
+        store.fail_poll_exhausted.store(true, Ordering::Relaxed);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<dyn ErasedHandler> = Arc::new(TypedHandler::new(RecordingHandler {
+            seen: Arc::clone(&seen),
+        }));
+        let registry = registry_with(vec![handler]);
+
+        let worker = OutboxWorker::new(store.clone(), registry, OutboxWorkerConfig::default());
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(worker.run(cancel.clone()));
+
+        store.await_polls(2).await;
+        cancel.cancel();
+        join.await.unwrap().unwrap();
+
+        assert_eq!(
+            store.delivered.lock().unwrap().as_slice(),
+            &[event_id],
+            "a failing sweep must not prevent the claim and dispatch phase"
         );
     }
 
