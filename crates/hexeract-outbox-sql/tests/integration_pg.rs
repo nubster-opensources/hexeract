@@ -189,6 +189,36 @@ impl Backend for PgBackend {
         .await
         .expect("expire lease");
     }
+
+    async fn make_undecodable(&self, event_id: Uuid) {
+        // Schema drift: a payload the store requires has become nullable.
+        for statement in [
+            "ALTER TABLE audit_outbox ALTER COLUMN payload DROP NOT NULL",
+            "ALTER TABLE audit_outbox_dead_letter ALTER COLUMN payload DROP NOT NULL",
+        ] {
+            sqlx::query(statement)
+                .execute(&self.pool)
+                .await
+                .expect("relax payload");
+        }
+        sqlx::query("UPDATE audit_outbox SET payload = NULL WHERE event_id = $1")
+            .bind(event_id)
+            .execute(&self.pool)
+            .await
+            .expect("corrupt row");
+    }
+
+    async fn occupy_dead_letter(&self, event_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO audit_outbox_dead_letter \
+             (event_id, event_type, payload, created_at, attempts, last_error) \
+             VALUES ($1, 'users.registered', '{}', NOW(), 1, 'occupied')",
+        )
+        .bind(event_id)
+        .execute(&self.pool)
+        .await
+        .expect("occupy dead letter");
+    }
 }
 
 macro_rules! backend_scenarios {
@@ -222,4 +252,7 @@ backend_scenarios!(
     exhausted_sweep_is_fenced_on_the_attempts_it_read,
     exhausted_sweep_ignores_envelopes_that_are_not_stranded,
     exhausted_sweep_without_dead_letter_table_returns_nothing_and_keeps_the_row,
+    undecodable_rows_consume_an_attempt_and_stop_blocking_the_queue,
+    exhausted_undecodable_row_is_dead_lettered_by_the_sweep,
+    refused_dead_letter_copy_defers_the_row_and_the_sweep_continues,
 );

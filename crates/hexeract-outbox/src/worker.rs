@@ -55,6 +55,11 @@ pub trait OutboxStore: Send + Sync + 'static {
     ///
     /// Envelopes that have reached or exceeded `max_attempts`, or whose
     /// `next_retry_at` is in the future, are excluded.
+    ///
+    /// The worker claims and settles only the envelopes returned here. A stored
+    /// row that cannot be decoded into an envelope is therefore the backend's to
+    /// settle, within `tx`: it should consume an attempt and be deferred, so
+    /// that it neither fails the batch nor is read again on every cycle.
     async fn poll<'a>(
         &self,
         tx: &mut Self::Tx<'a>,
@@ -81,6 +86,9 @@ pub trait OutboxStore: Send + Sync + 'static {
     /// it must return an empty batch, otherwise the same rows would be read and
     /// reported on every cycle. The default implementation does so, so existing
     /// implementors compile unchanged.
+    ///
+    /// As in [`Self::poll`], a row that cannot be decoded is the backend's to
+    /// settle: it should be moved to the dead-letter store within `tx`.
     async fn poll_exhausted<'a>(
         &self,
         _tx: &mut Self::Tx<'a>,
