@@ -446,7 +446,18 @@ where
     ///
     /// The future resolves to `Ok(())` once the supplied
     /// [`CancellationToken`] is cancelled. Transient store errors are
-    /// logged via `tracing` and the loop continues. Typical usage:
+    /// logged via `tracing` and the loop continues.
+    ///
+    /// Cancellation is observed between cycles, during waits and between two
+    /// envelopes of a claimed batch. The envelope in flight is settled first,
+    /// so a shutdown waits for at most one handler, itself bounded by
+    /// [`OutboxWorkerConfig::dispatch_timeout`]. The envelopes of the batch not
+    /// yet dispatched stay under their soft lease and become claimable again
+    /// once it expires. The claim has already counted an attempt for each of
+    /// them, so one that was claimed for its last attempt is dead-lettered by
+    /// a later sweep instead of being dispatched.
+    ///
+    /// Typical usage:
     ///
     /// ```no_run
     /// # use hexeract_outbox::{OutboxStore, OutboxWorker};
@@ -555,7 +566,19 @@ where
         let count = envelopes.len();
 
         // Phase 2: dispatch + ack (one transaction per envelope, outside the poll lock)
-        for envelope in &envelopes {
+        for (dispatched, envelope) in envelopes.iter().enumerate() {
+            // Stop at the first envelope not yet dispatched: running the rest
+            // would hold the shutdown for up to `batch_size x
+            // dispatch_timeout`, and would hand each handler an already
+            // cancelled token, turning healthy envelopes into failed attempts
+            // (#332).
+            if cancel.is_cancelled() {
+                tracing::info!(
+                    undispatched = count - dispatched,
+                    "outbox worker cancelled mid-batch; leaving the remaining envelopes to their lease"
+                );
+                break;
+            }
             // Isolate per-envelope settle failures: a transient DB error while
             // acking one envelope must not abandon the rest of the claimed
             // batch (those rows would otherwise wait out the whole lease before
@@ -1650,6 +1673,69 @@ mod tests {
             "worker took {:?} to stop",
             started.elapsed()
         );
+    }
+
+    /// Handler that triggers the worker's shutdown on its first call, then
+    /// gives up at once when it is handed an already cancelled context, as a
+    /// cooperative handler does.
+    struct CancellingHandler {
+        shutdown: CancellationToken,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Handler<UserRegistered> for CancellingHandler {
+        type Error = OutboxError;
+        async fn handle(
+            &self,
+            _event: UserRegistered,
+            ctx: &HandlerContext,
+        ) -> Result<(), Self::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if ctx.cancellation.is_cancelled() {
+                return Err(OutboxError::Internal("cancelled".into()));
+            }
+            self.shutdown.cancel();
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_stops_dispatching_the_batch_once_cancelled() {
+        let envelopes: Vec<OutboxEnvelope> = (1..=3)
+            .map(|n| fresh_envelope(Uuid::from_u128(n)))
+            .collect();
+        let event_ids: Vec<Uuid> = envelopes.iter().map(|e| e.event_id).collect();
+        let store = MockStore::new(envelopes);
+        let cancel = CancellationToken::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn ErasedHandler> = Arc::new(TypedHandler::new(CancellingHandler {
+            shutdown: cancel.clone(),
+            calls: Arc::clone(&calls),
+        }));
+        let worker = OutboxWorker::new(
+            store.clone(),
+            registry_with(vec![handler]),
+            OutboxWorkerConfig::default(),
+        );
+
+        worker.run(cancel).await.unwrap();
+
+        assert_eq!(
+            store.claimed.lock().unwrap().as_slice(),
+            event_ids.as_slice(),
+            "the whole batch must have been claimed for the test to mean anything"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.delivered.lock().unwrap().as_slice(),
+            &event_ids[..1],
+            "the envelope in flight must still be settled"
+        );
+        assert!(
+            store.failed.lock().unwrap().is_empty(),
+            "an envelope that was never dispatched must not be recorded as failed"
+        );
+        assert!(store.dead_lettered.lock().unwrap().is_empty());
     }
 
     /// Handler that never resolves, used to prove `dispatch_timeout` is

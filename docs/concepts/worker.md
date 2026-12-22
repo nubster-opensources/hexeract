@@ -33,7 +33,7 @@ cancel.cancel();
 join.await??;
 ```
 
-All three workers honour the `CancellationToken`: `OutboxWorker` and `SchedulerWorker` check between poll cycles, `RabbitMqWorker` selects on `consumer.next()` and the cancel signal. A cancelled worker drains the in-flight envelope (if any) and returns `Ok(())`.
+All three workers honour the `CancellationToken`: `OutboxWorker` and `SchedulerWorker` check between poll cycles and between two messages of a claimed batch, `RabbitMqWorker` selects on `consumer.next()` and the cancel signal. A cancelled worker drains the in-flight envelope (if any) and returns `Ok(())`.
 
 ## Outbox-specific timing
 
@@ -82,18 +82,20 @@ Idempotency is not optional. The recommended pattern is to write the side effect
 
 ## Graceful shutdown
 
-Both workers honour cooperative cancellation:
+All three workers honour cooperative cancellation:
 
 1. Caller flips the `CancellationToken`.
-2. `OutboxWorker` finishes the current poll cycle (commits the transaction or rolls back) and exits the loop.
+2. `OutboxWorker` and `SchedulerWorker` settle the message in flight, leave the rest of the claimed batch undispatched and exit the loop. The wait is bounded by one `dispatch_timeout`, not by the whole batch.
 3. `RabbitMqWorker` stops consuming. A handler dispatched inline (an acknowledged mode, or `no_ack` without `max_buffered`) resolves through the handler, the worker sends the ack or nack, then exits the consume loop. The `no_ack` handlers it spawned (bounded by `max_buffered`) are drained for at most the shutdown grace period, 30 seconds by default, tunable with `shutdown_grace`.
 4. `run` returns `Ok(())` when every handler finished in time, and the `JoinHandle` resolves. Handlers still running when the grace period expires are aborted and `run` returns `BusError::ShutdownDrainTimedOut`.
+
+The messages an `OutboxWorker` or a `SchedulerWorker` leaves undispatched stay under their lease (300 seconds for a full batch with the defaults) and are claimed again once it expires. The claim already counted an attempt for each of them, so a message claimed for its last attempt is moved to the dead-letter state by a later sweep without having been dispatched on that attempt. Size `max_attempts` with restarts in mind, and avoid `max_attempts = 1` with a `batch_size` above one.
 
 Every delivery receives a child of the worker's token as `ctx.cancellation`, so a handler that selects on it sees the shutdown and can give up its work inside the grace period. Under `AckMode::Manual`, a handler that returns an error because it was cancelled follows the retry path, so the delivery is not lost. `AckMode::Unacknowledged` stays at-most-once even with a managed shutdown: the message an aborted handler was working on is already gone from the broker.
 
 A worker parked on a full `max_buffered` bound stops waiting for a slot as soon as the token fires and moves on to the drain.
 
-A panic does not behave the same in every worker. `RabbitMqWorker` catches a panicking handler and treats it as a delivery failure (`BusError::Internal`, "handler panicked"), so it follows the retry path and the worker keeps running. `OutboxWorker` and `SchedulerWorker` do not catch it: the panic bubbles to the `JoinHandle`. In every case, prefer mapping failures to `Result::Err` rather than panicking.
+A panic does not behave the same in every worker. `RabbitMqWorker` catches a panicking handler and treats it as a delivery failure (`BusError::Internal`, "handler panicked"), so it follows the retry path and the worker keeps running. `OutboxWorker` does the same and records a failed attempt (`OutboxError::HandlerPanicked`). `SchedulerWorker` does not catch it: the panic bubbles to the `JoinHandle`. In every case, prefer mapping failures to `Result::Err` rather than panicking.
 
 ## Connection loss and supervised recovery
 

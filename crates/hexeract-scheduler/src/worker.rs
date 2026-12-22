@@ -109,8 +109,14 @@ where
     ///
     /// Each iteration claims and settles one batch, then waits: `poll_interval`
     /// after an empty or failed cycle, or `min_cycle_delay` after a non-empty
-    /// one. Cancellation is observed promptly between and during waits; the
-    /// batch in flight when cancellation arrives is finished first.
+    /// one. Cancellation is observed between cycles, during waits and between
+    /// two occurrences of a claimed batch. The occurrence in flight is settled
+    /// first, so a shutdown waits for at most one dispatch, itself bounded by
+    /// [`SchedulerWorkerConfig::dispatch_timeout`]. The occurrences of the
+    /// batch not yet dispatched stay leased and become claimable again once
+    /// the lease expires. The claim has already counted an attempt for each of
+    /// them, so one that was claimed for its last attempt is dead-lettered by
+    /// a later sweep instead of being dispatched.
     ///
     /// # Errors
     ///
@@ -119,7 +125,7 @@ where
     /// propagated.
     pub async fn run(self, cancel: CancellationToken) -> Result<(), SchedulerError> {
         while !cancel.is_cancelled() {
-            let wait = match self.poll_cycle().await {
+            let wait = match self.poll_cycle(&cancel).await {
                 Ok(0) => Some(self.config.poll_interval),
                 Ok(_) => {
                     (!self.config.min_cycle_delay.is_zero()).then_some(self.config.min_cycle_delay)
@@ -141,7 +147,7 @@ where
 
     /// Claim and settle one batch, returning the number of occurrences claimed.
     #[tracing::instrument(name = "scheduler.tick", skip_all, fields(claimed = tracing::field::Empty))]
-    async fn poll_cycle(&self) -> Result<usize, SchedulerError> {
+    async fn poll_cycle(&self, cancel: &CancellationToken) -> Result<usize, SchedulerError> {
         let swept = self.store.dead_letter_exhausted().await?;
         if swept > 0 {
             tracing::error!(
@@ -159,7 +165,17 @@ where
         if count > 0 {
             tracing::debug!(claimed = count, "scheduler claimed due occurrences");
         }
-        for occurrence in claimed {
+        for (dispatched, occurrence) in claimed.into_iter().enumerate() {
+            // Stop at the first occurrence not yet dispatched: running the
+            // rest would hold the shutdown for up to `batch_size x
+            // dispatch_timeout` (#332).
+            if cancel.is_cancelled() {
+                tracing::info!(
+                    undispatched = count - dispatched,
+                    "scheduler worker cancelled mid-batch; leaving the remaining occurrences to their lease"
+                );
+                break;
+            }
             let schedule_id = occurrence.message.schedule_id;
             if let Err(error) = self.settle(occurrence).await {
                 tracing::error!(
@@ -365,6 +381,7 @@ mod tests {
     use crate::target::Target;
     use hexeract_outbox::Event;
     use serde::{Deserialize, Serialize};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio_util::sync::CancellationToken;
     use tracing_test::traced_test;
@@ -439,7 +456,10 @@ mod tests {
         let schedule_id = insert_delay(&store, 3).await;
         let worker = SchedulerWorker::new(store, SuccessSink, test_config());
 
-        let claimed = worker.poll_cycle().await.expect("cycle succeeds");
+        let claimed = worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert_eq!(claimed, 1);
 
         let snapshot = worker
@@ -460,7 +480,10 @@ mod tests {
         store.insert(&message, 3).await.unwrap();
         let worker = SchedulerWorker::new(store, SuccessSink, test_config());
 
-        let claimed = worker.poll_cycle().await.expect("cycle succeeds");
+        let claimed = worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert_eq!(claimed, 1);
 
         let snapshot = worker.store.inspect(schedule_id).await.unwrap().unwrap();
@@ -475,7 +498,10 @@ mod tests {
         let schedule_id = insert_delay(&store, 3).await;
         let worker = SchedulerWorker::new(store, FailingSink, test_config());
 
-        let claimed = worker.poll_cycle().await.expect("cycle succeeds");
+        let claimed = worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert_eq!(claimed, 1);
 
         let snapshot = worker.store.inspect(schedule_id).await.unwrap().unwrap();
@@ -485,7 +511,10 @@ mod tests {
 
         // The retry deadline is an hour out, so the occurrence is not reclaimed
         // on the next immediate cycle.
-        let again = worker.poll_cycle().await.expect("cycle succeeds");
+        let again = worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert_eq!(again, 0);
     }
 
@@ -495,7 +524,10 @@ mod tests {
         let schedule_id = insert_delay(&store, 1).await;
         let worker = SchedulerWorker::new(store, FailingSink, test_config());
 
-        let claimed = worker.poll_cycle().await.expect("cycle succeeds");
+        let claimed = worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert_eq!(claimed, 1);
 
         let snapshot = worker.store.inspect(schedule_id).await.unwrap().unwrap();
@@ -528,6 +560,55 @@ mod tests {
             .expect("graceful shutdown");
     }
 
+    /// Sink that triggers the worker's shutdown on every dispatch.
+    struct CancellingSink {
+        shutdown: CancellationToken,
+        dispatched: Arc<Mutex<Vec<Uuid>>>,
+    }
+
+    impl ScheduleSink for CancellingSink {
+        async fn dispatch(&self, message: &ScheduledMessage) -> Result<(), SchedulerError> {
+            self.dispatched.lock().unwrap().push(message.schedule_id);
+            self.shutdown.cancel();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_cycle_stops_dispatching_the_batch_once_cancelled() {
+        let store = InMemoryScheduleStore::new();
+        let mut schedule_ids = Vec::new();
+        for _ in 0..3 {
+            schedule_ids.push(insert_delay(&store, 3).await);
+        }
+        let cancel = CancellationToken::new();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let sink = CancellingSink {
+            shutdown: cancel.clone(),
+            dispatched: Arc::clone(&dispatched),
+        };
+        let worker = SchedulerWorker::new(store, sink, test_config());
+
+        let claimed = worker.poll_cycle(&cancel).await.expect("cycle succeeds");
+
+        assert_eq!(claimed, 3, "the whole batch must be claimed");
+        let dispatched = dispatched.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 1);
+        for schedule_id in schedule_ids {
+            let snapshot = worker.store.inspect(schedule_id).await.unwrap().unwrap();
+            assert_eq!(
+                snapshot.last_error, None,
+                "an undispatched occurrence must not be recorded as failed"
+            );
+            let expected = if dispatched.contains(&schedule_id) {
+                ScheduleStatus::Delivered
+            } else {
+                ScheduleStatus::Pending
+            };
+            assert_eq!(snapshot.status, expected);
+        }
+    }
+
     // --- dispatch_lag unit tests ---
 
     #[test]
@@ -556,7 +637,10 @@ mod tests {
         let store = InMemoryScheduleStore::new();
         insert_delay(&store, 3).await;
         let worker = SchedulerWorker::new(store, SuccessSink, test_config());
-        worker.poll_cycle().await.expect("cycle succeeds");
+        worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert!(logs_contain("scheduled occurrence dispatched"));
     }
 
@@ -566,7 +650,10 @@ mod tests {
         let store = InMemoryScheduleStore::new();
         insert_delay(&store, 1).await;
         let worker = SchedulerWorker::new(store, FailingSink, test_config());
-        worker.poll_cycle().await.expect("cycle succeeds");
+        worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert!(logs_contain("scheduled occurrence dead-lettered"));
     }
 
@@ -578,7 +665,10 @@ mod tests {
             ScheduledMessage::cron(Target::outbox(), "0 0 * * *", past(), &ReminderDue).unwrap();
         store.insert(&message, 3).await.unwrap();
         let worker = SchedulerWorker::new(store, SuccessSink, test_config());
-        worker.poll_cycle().await.expect("cycle succeeds");
+        worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
         assert!(logs_contain("scheduled occurrence rescheduled"));
     }
 
@@ -606,7 +696,10 @@ mod tests {
         await_lease_expiry(short_lease).await;
 
         let worker = SchedulerWorker::new(store, SuccessSink, test_config());
-        worker.poll_cycle().await.expect("cycle succeeds");
+        worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
 
         let snapshot = worker.store.inspect(schedule_id).await.unwrap().unwrap();
         assert_eq!(snapshot.status, ScheduleStatus::DeadLettered);
@@ -638,7 +731,10 @@ mod tests {
         await_lease_expiry(short_lease).await;
 
         let worker = SchedulerWorker::new(store, SuccessSink, test_config());
-        worker.poll_cycle().await.expect("cycle succeeds");
+        worker
+            .poll_cycle(&CancellationToken::new())
+            .await
+            .expect("cycle succeeds");
 
         assert!(logs_contain(
             "swept schedules whose attempt budget was exhausted by a crashed worker"
