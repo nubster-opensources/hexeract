@@ -1705,6 +1705,7 @@ version = "0.7.0"
 dependencies = [
  "async-trait",
  "fastrand",
+ "futures-util",
  "hexeract-core",
  "serde",
  "serde_json",

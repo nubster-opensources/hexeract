@@ -25,6 +25,7 @@ use hexeract_outbox::ErasedHandler;
 use hexeract_outbox::Event;
 use hexeract_outbox::Handler;
 use hexeract_outbox::IdempotentOutboxEnqueue;
+use hexeract_outbox::OutboxEnvelope;
 use hexeract_outbox::OutboxError;
 use hexeract_outbox::OutboxPublisher;
 use hexeract_outbox::OutboxStore;
@@ -116,6 +117,10 @@ where
     /// Whether `next_retry_at` for `event_id` lies in the future, measured on
     /// the clock of the database itself.
     async fn is_retry_deferred(&self, event_id: Uuid) -> bool;
+
+    /// Move `next_retry_at` for `event_id` one hour into the past, measured on
+    /// the clock of the database itself, so the lease it carries has expired.
+    async fn expire_lease(&self, event_id: Uuid);
 }
 
 /// Handler that records the events it saw and lets a scenario await progress
@@ -971,5 +976,184 @@ pub(crate) async fn fence_beyond_the_integer_column_is_an_error_not_a_saturation
     assert!(
         !applied,
         "the largest storable value matches no stored attempt, so nothing applies"
+    );
+}
+
+/// Poll exhausted envelopes in a transaction of their own.
+async fn poll_exhausted_once<S>(
+    store: &S,
+    max_attempts: u32,
+) -> Result<Vec<OutboxEnvelope>, OutboxError>
+where
+    S: OutboxStore,
+    for<'tx> S::Tx<'tx>: Send,
+{
+    let mut client = store.acquire().await?;
+    let mut tx = store.begin(&mut client).await?;
+    let envelopes = store.poll_exhausted(&mut tx, 10, max_attempts).await?;
+    store.commit(tx).await?;
+    Ok(envelopes)
+}
+
+/// Publish an event whose only attempt was claimed and whose lease then
+/// expired with no settlement: what a worker dying on its final attempt leaves
+/// behind when `max_attempts` is 1.
+async fn strand_on_final_attempt<B: Backend>(backend: &B, email: &str) -> Uuid
+where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let event_id = backend
+        .publisher()
+        .publish(&sample(email))
+        .await
+        .expect("publish must succeed");
+    let claimed = claim_once(&backend.store(), &[(event_id, 0)])
+        .await
+        .expect("claim must succeed");
+    assert_eq!(claimed, vec![event_id], "the claim must be served");
+    backend.expire_lease(event_id).await;
+    event_id
+}
+
+/// An envelope whose final attempt was claimed and never settled is moved to
+/// the dead-letter table by the next worker cycle, and never dispatched again.
+pub(crate) async fn exhausted_envelope_with_expired_lease_is_dead_lettered_on_the_next_cycle<
+    B: Backend,
+>(
+    backend: &B,
+) where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let event_id = strand_on_final_attempt(backend, "stranded@example.com").await;
+
+    let config = OutboxWorkerConfig {
+        max_attempts: 1,
+        ..eager_polling()
+    };
+    let recorder = Recorder::new();
+    let worker = RunningWorker::spawn(backend.store_with_dead_letter(), recorder.clone(), config);
+
+    await_condition("the stranded envelope to be dead-lettered", || async {
+        backend.dead_letter_count(event_id).await == 1
+    })
+    .await;
+
+    worker.shutdown().await;
+    assert_eq!(
+        backend.row_count(event_id).await,
+        0,
+        "the stranded envelope must leave the main table"
+    );
+    assert_eq!(
+        recorder.count(),
+        0,
+        "an exhausted envelope must not be dispatched again"
+    );
+    assert_eq!(backend.delivered_count(event_id).await, 0);
+}
+
+/// The sweep moves an envelope only while its attempt counter still equals the
+/// value the sweep read.
+pub(crate) async fn exhausted_sweep_is_fenced_on_the_attempts_it_read<B: Backend>(backend: &B)
+where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let store = backend.store_with_dead_letter();
+    let event_id = strand_on_final_attempt(backend, "fenced-sweep@example.com").await;
+
+    let polled = poll_exhausted_once(&store, 1)
+        .await
+        .expect("the sweep poll must succeed");
+    assert_eq!(polled.len(), 1, "the stranded envelope must be polled");
+    assert_eq!(polled[0].event_id, event_id);
+    assert_eq!(polled[0].attempts, 1);
+
+    // Another owner claims the envelope between the sweep's read and its move.
+    let taken_over = claim_once(&store, &[(event_id, polled[0].attempts)])
+        .await
+        .expect("the takeover claim must succeed");
+    assert_eq!(taken_over, vec![event_id]);
+
+    let moved = dead_letter_once(&store, event_id, "sweep", polled[0].attempts)
+        .await
+        .expect("a lost lease is not an error");
+
+    assert!(!moved, "a stale sweep must report that it did not apply");
+    assert_eq!(backend.row_count(event_id).await, 1);
+    assert_eq!(backend.dead_letter_count(event_id).await, 0);
+    assert_eq!(backend.attempts(event_id).await, 2);
+}
+
+/// An envelope with budget left, or exhausted but still under an unexpired
+/// lease, is not returned by the sweep and is left untouched.
+pub(crate) async fn exhausted_sweep_ignores_envelopes_that_are_not_stranded<B: Backend>(backend: &B)
+where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let store = backend.store_with_dead_letter();
+    let publisher = backend.publisher();
+    let fresh = publisher
+        .publish(&sample("fresh@example.com"))
+        .await
+        .expect("publish must succeed");
+    let leased = publisher
+        .publish(&sample("leased@example.com"))
+        .await
+        .expect("publish must succeed");
+    let claimed = claim_once(&store, &[(leased, 0)])
+        .await
+        .expect("claim must succeed");
+    assert_eq!(claimed, vec![leased]);
+
+    let polled = poll_exhausted_once(&store, 1)
+        .await
+        .expect("the sweep poll must succeed");
+
+    assert!(
+        polled.is_empty(),
+        "neither an unclaimed envelope nor one under an unexpired lease is stranded"
+    );
+    assert_eq!(backend.attempts(fresh).await, 0);
+    assert_eq!(backend.attempts(leased).await, 1);
+    assert_eq!(backend.row_count(fresh).await, 1);
+    assert_eq!(backend.row_count(leased).await, 1);
+    assert_eq!(backend.dead_letter_count(leased).await, 0);
+
+    let still_budgeted = poll_exhausted_once(&store, 2)
+        .await
+        .expect("the sweep poll must succeed");
+    assert!(
+        still_budgeted.is_empty(),
+        "an envelope below max_attempts is not exhausted"
+    );
+}
+
+/// Without a dead-letter table, an exhausted row stays in the main table by
+/// design: the sweep must read nothing, or it would report it every cycle.
+pub(crate) async fn exhausted_sweep_without_dead_letter_table_returns_nothing_and_keeps_the_row<
+    B: Backend,
+>(
+    backend: &B,
+) where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let event_id = strand_on_final_attempt(backend, "no-dead-letter@example.com").await;
+
+    let without = poll_exhausted_once(&backend.store(), 1)
+        .await
+        .expect("the sweep poll must succeed");
+    assert!(
+        without.is_empty(),
+        "a store with no dead-letter table must not sweep"
+    );
+    assert_eq!(backend.row_count(event_id).await, 1);
+
+    let with = poll_exhausted_once(&backend.store_with_dead_letter(), 1)
+        .await
+        .expect("the sweep poll must succeed");
+    assert_eq!(
+        with.len(),
+        1,
+        "the same row is stranded once a dead-letter table is configured"
     );
 }

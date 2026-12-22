@@ -177,6 +177,18 @@ impl Backend for PgBackend {
         .expect("deferred probe");
         count == 1
     }
+
+    async fn expire_lease(&self, event_id: Uuid) {
+        sqlx::query(
+            "UPDATE audit_outbox \
+             SET next_retry_at = NOW() - INTERVAL '1 hour' \
+             WHERE event_id = $1",
+        )
+        .bind(event_id)
+        .execute(&self.pool)
+        .await
+        .expect("expire lease");
+    }
 }
 
 macro_rules! backend_scenarios {
@@ -206,4 +218,8 @@ backend_scenarios!(
     stale_dead_lettering_is_refused_and_leaves_the_row_in_place,
     competing_workers_smoke_dispatch_each_event_once,
     fence_beyond_the_integer_column_is_an_error_not_a_saturation,
+    exhausted_envelope_with_expired_lease_is_dead_lettered_on_the_next_cycle,
+    exhausted_sweep_is_fenced_on_the_attempts_it_read,
+    exhausted_sweep_ignores_envelopes_that_are_not_stranded,
+    exhausted_sweep_without_dead_letter_table_returns_nothing_and_keeps_the_row,
 );
