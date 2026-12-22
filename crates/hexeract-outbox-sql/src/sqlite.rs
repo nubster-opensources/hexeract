@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use crate::DEFAULT_TABLE_NAME;
 use crate::dialect::Dialect;
+use crate::dialect::UNDECODABLE_RETRY_DELAY;
 use crate::envelope::assemble_envelope;
 use crate::envelope::parse_sqlite_utc;
 use crate::fence::bindable_claims;
@@ -84,7 +85,7 @@ fn database_error(error: impl std::error::Error + Send + Sync + 'static) -> Outb
 ///
 /// Kept separate from the poll loop so a decode failure (notably a timestamp
 /// that does not match either accepted SQLite layout) can be isolated to the
-/// offending row (logged and skipped) instead of aborting the whole batch.
+/// offending row instead of aborting the whole batch.
 fn decode_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Result<OutboxEnvelope, OutboxError> {
     let event_id: Uuid = row.try_get("event_id").map_err(database_error)?;
     let event_type: String = row.try_get("event_type").map_err(database_error)?;
@@ -112,8 +113,10 @@ fn decode_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Result<OutboxEnvelope, Ou
 
 #[derive(Debug, Clone)]
 struct DeadLetterSql {
-    insert_sql: Arc<str>,
-    delete_sql: Arc<str>,
+    insert: Arc<str>,
+    delete: Arc<str>,
+    insert_undecodable: Arc<str>,
+    delete_undecodable: Arc<str>,
 }
 
 /// Apply the canonical SQLite outbox schema to the target database.
@@ -147,6 +150,7 @@ pub struct SqliteOutboxStore {
     poll_exhausted_sql: Arc<str>,
     mark_delivered_sql: Arc<str>,
     mark_failed_sql: Arc<str>,
+    fail_undecodable_sql: Arc<str>,
     dead_letter: Option<Arc<DeadLetterSql>>,
 }
 
@@ -164,6 +168,7 @@ impl SqliteOutboxStore {
         let poll_exhausted_sql = DIALECT.poll_exhausted_sql(&table_name);
         let mark_delivered_sql = DIALECT.mark_delivered_sql(&table_name);
         let mark_failed_sql = DIALECT.mark_failed_sql(&table_name);
+        let fail_undecodable_sql = DIALECT.fail_undecodable_sql(&table_name);
         Ok(Self {
             pool,
             table_name: Arc::from(table_name),
@@ -171,6 +176,7 @@ impl SqliteOutboxStore {
             poll_exhausted_sql: Arc::from(poll_exhausted_sql),
             mark_delivered_sql: Arc::from(mark_delivered_sql),
             mark_failed_sql: Arc::from(mark_failed_sql),
+            fail_undecodable_sql: Arc::from(fail_undecodable_sql),
             dead_letter: None,
         })
     }
@@ -197,11 +203,65 @@ impl SqliteOutboxStore {
         validate_table_name(&dlq)?;
         let insert_sql = DIALECT.insert_dead_letter_sql(&self.table_name, &dlq);
         let delete_sql = DIALECT.delete_from_main_sql(&self.table_name);
+        let insert_undecodable_sql =
+            DIALECT.insert_undecodable_dead_letter_sql(&self.table_name, &dlq);
+        let delete_undecodable_sql = DIALECT.delete_undecodable_sql(&self.table_name);
         self.dead_letter = Some(Arc::new(DeadLetterSql {
-            insert_sql: Arc::from(insert_sql),
-            delete_sql: Arc::from(delete_sql),
+            insert: Arc::from(insert_sql),
+            delete: Arc::from(delete_sql),
+            insert_undecodable: Arc::from(insert_undecodable_sql),
+            delete_undecodable: Arc::from(delete_undecodable_sql),
         }));
         Ok(self)
+    }
+
+    /// Consume one attempt of a polled row that does not decode, and defer it.
+    ///
+    /// The worker only claims the envelopes it receives, so a row it never sees
+    /// would otherwise match the poll again on every cycle and hold a slot of
+    /// the batch forever (#330).
+    async fn fail_undecodable(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: i64,
+        error: &str,
+    ) -> Result<(), OutboxError> {
+        sqlx::query(AssertSqlSafe(self.fail_undecodable_sql.clone()))
+            .bind(error)
+            .bind(sqlite_seconds_modifier(UNDECODABLE_RETRY_DELAY))
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    /// Move a row that does not decode to the dead-letter table.
+    ///
+    /// The copy and the removal share a savepoint, so a copy the dead-letter
+    /// table refuses leaves the row in place and the transaction usable.
+    async fn dead_letter_undecodable(
+        tx: &mut Transaction<'_, Sqlite>,
+        dlq: &DeadLetterSql,
+        id: i64,
+        error: &str,
+    ) -> Result<(), OutboxError> {
+        let mut savepoint = tx.begin().await.map_err(database_error)?;
+        let copied = sqlx::query(AssertSqlSafe(dlq.insert_undecodable.clone()))
+            .bind(error)
+            .bind(id)
+            .execute(&mut *savepoint)
+            .await;
+        if let Err(refusal) = copied {
+            savepoint.rollback().await.map_err(database_error)?;
+            return Err(database_error(refusal));
+        }
+        sqlx::query(AssertSqlSafe(dlq.delete_undecodable.clone()))
+            .bind(id)
+            .execute(&mut *savepoint)
+            .await
+            .map_err(database_error)?;
+        savepoint.commit().await.map_err(database_error)
     }
 }
 
@@ -235,19 +295,30 @@ impl OutboxStore for SqliteOutboxStore {
 
         let mut envelopes = Vec::with_capacity(rows.len());
         for row in rows {
-            // A single undecodable row (e.g. an externally written timestamp in
-            // an unexpected layout) must not abort the whole poll: that
-            // head-of-line poisons the queue forever (#214). Log it and skip so
-            // the rest of the batch keeps draining.
+            // A single undecodable row (schema drift, corrupt payload) must not
+            // abort the whole poll (#214), nor be read again on every cycle
+            // (#330): it burns an attempt here, since the worker never sees it.
             match decode_sqlite_row(&row) {
                 Ok(envelope) => envelopes.push(envelope),
                 Err(error) => {
                     let event_id = row.try_get::<Uuid, _>("event_id").ok();
+                    // Unchecked: a hand-written schema may use another integer
+                    // type, and one bad row must never fail the whole batch.
+                    let Ok(id) = row.try_get_unchecked::<i64, _>("id") else {
+                        tracing::error!(
+                            ?event_id,
+                            error = %error,
+                            "skipping undecodable outbox row whose id is unreadable too"
+                        );
+                        continue;
+                    };
                     tracing::error!(
+                        id,
                         ?event_id,
                         error = %error,
-                        "skipping undecodable outbox row; the rest of the batch continues"
+                        "undecodable outbox row, recording a failed attempt; the rest of the batch continues"
                     );
+                    self.fail_undecodable(tx, id, &error.to_string()).await?;
                 }
             }
         }
@@ -263,9 +334,9 @@ impl OutboxStore for SqliteOutboxStore {
         // Without a dead-letter table an exhausted row stays in the main table
         // by design, and dead-lettering it is a no-op: sweeping it would read
         // and report the same row on every cycle.
-        if self.dead_letter.is_none() {
+        let Some(dlq) = &self.dead_letter else {
             return Ok(Vec::new());
-        }
+        };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let max = i64::from(max_attempts);
         let rows = sqlx::query(AssertSqlSafe(self.poll_exhausted_sql.clone()))
@@ -277,17 +348,41 @@ impl OutboxStore for SqliteOutboxStore {
 
         let mut envelopes = Vec::with_capacity(rows.len());
         for row in rows {
-            // Same isolation as `poll`: one undecodable row is logged and
-            // skipped so it cannot block the rest of the sweep (#214).
+            // No envelope can be built from an undecodable row, so the worker
+            // cannot dead-letter it: the store moves it itself (#330).
             match decode_sqlite_row(&row) {
                 Ok(envelope) => envelopes.push(envelope),
                 Err(error) => {
                     let event_id = row.try_get::<Uuid, _>("event_id").ok();
-                    tracing::error!(
-                        ?event_id,
-                        error = %error,
-                        "skipping undecodable exhausted outbox row; the rest of the sweep continues"
-                    );
+                    // Unchecked: a hand-written schema may use another integer
+                    // type, and one bad row must never fail the whole batch.
+                    let Ok(id) = row.try_get_unchecked::<i64, _>("id") else {
+                        tracing::error!(
+                            ?event_id,
+                            error = %error,
+                            "skipping undecodable outbox row whose id is unreadable too"
+                        );
+                        continue;
+                    };
+                    let message = error.to_string();
+                    match Self::dead_letter_undecodable(tx, dlq, id, &message).await {
+                        Ok(()) => tracing::error!(
+                            id,
+                            ?event_id,
+                            error = %message,
+                            "undecodable outbox row exhausted its attempts, moved to dead letter"
+                        ),
+                        Err(refusal) => {
+                            tracing::error!(
+                                id,
+                                ?event_id,
+                                error = %message,
+                                refusal = %refusal,
+                                "undecodable outbox row could not be moved to dead letter, deferring it"
+                            );
+                            self.fail_undecodable(tx, id, &message).await?;
+                        }
+                    }
                 }
             }
         }
@@ -351,13 +446,13 @@ impl OutboxStore for SqliteOutboxStore {
         // dead-lettering leaves nothing in the dead-letter table: the fence
         // is carried by the delete alone, and the copy is undone with it.
         let mut savepoint = (&mut *tx).begin().await.map_err(database_error)?;
-        sqlx::query(AssertSqlSafe(dlq.insert_sql.clone()))
+        sqlx::query(AssertSqlSafe(dlq.insert.clone()))
             .bind(error)
             .bind(event_id)
             .execute(&mut *savepoint)
             .await
             .map_err(database_error)?;
-        let removed = sqlx::query(AssertSqlSafe(dlq.delete_sql.clone()))
+        let removed = sqlx::query(AssertSqlSafe(dlq.delete.clone()))
             .bind(event_id)
             .bind(claimed_attempt)
             .execute(&mut *savepoint)

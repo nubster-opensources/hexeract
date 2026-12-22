@@ -121,6 +121,15 @@ where
     /// Move `next_retry_at` for `event_id` one hour into the past, measured on
     /// the clock of the database itself, so the lease it carries has expired.
     async fn expire_lease(&self, event_id: Uuid);
+
+    /// Corrupt the stored row for `event_id` so that the store can no longer
+    /// decode it into an envelope, while the dead-letter table still accepts a
+    /// copy of it.
+    async fn make_undecodable(&self, event_id: Uuid);
+
+    /// Occupy `event_id` in the dead-letter table, so that copying the outbox
+    /// row there violates its unique constraint.
+    async fn occupy_dead_letter(&self, event_id: Uuid);
 }
 
 /// Handler that records the events it saw and lets a scenario await progress
@@ -1155,5 +1164,123 @@ pub(crate) async fn exhausted_sweep_without_dead_letter_table_returns_nothing_an
         with.len(),
         1,
         "the same row is stranded once a dead-letter table is configured"
+    );
+}
+
+/// Poll at most `batch_size` envelopes in a transaction of their own, without
+/// claiming them.
+async fn poll_once<S>(
+    store: &S,
+    batch_size: usize,
+    max_attempts: u32,
+) -> Result<Vec<OutboxEnvelope>, OutboxError>
+where
+    S: OutboxStore,
+    for<'tx> S::Tx<'tx>: Send,
+{
+    let mut client = store.acquire().await?;
+    let mut tx = store.begin(&mut client).await?;
+    let envelopes = store.poll(&mut tx, batch_size, max_attempts).await?;
+    store.commit(tx).await?;
+    Ok(envelopes)
+}
+
+/// Publish an event, then corrupt its row.
+async fn publish_undecodable<B: Backend>(backend: &B, email: &str) -> Uuid
+where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let event_id = backend
+        .publisher()
+        .publish(&sample(email))
+        .await
+        .expect("publish must succeed");
+    backend.make_undecodable(event_id).await;
+    event_id
+}
+
+/// #330: undecodable rows filling a whole batch at the head of the queue burn
+/// an attempt and are deferred, so the next poll reaches the row behind them.
+pub(crate) async fn undecodable_rows_consume_an_attempt_and_stop_blocking_the_queue<B: Backend>(
+    backend: &B,
+) where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let store = backend.store();
+    let poison = publish_undecodable(backend, "poison@example.com").await;
+    let healthy = backend
+        .publisher()
+        .publish(&sample("healthy@example.com"))
+        .await
+        .expect("publish must succeed");
+
+    let blocked = poll_once(&store, 1, 5).await.expect("poll must succeed");
+    assert!(blocked.is_empty(), "the head row cannot be decoded");
+    assert_eq!(backend.attempts(poison).await, 1);
+    assert!(backend.is_retry_deferred(poison).await);
+    assert!(
+        backend.last_error(poison).await.is_some(),
+        "the decode failure must be recorded on the row"
+    );
+
+    let unblocked = poll_once(&store, 1, 5).await.expect("poll must succeed");
+    assert_eq!(unblocked.len(), 1, "the row behind must now be reachable");
+    assert_eq!(unblocked[0].event_id, healthy);
+    assert_eq!(
+        backend.attempts(poison).await,
+        1,
+        "a deferred row must not burn another attempt before its delay elapses"
+    );
+}
+
+/// #330: an undecodable row that spent its budget is moved to the dead-letter
+/// table by the sweep, although no envelope can be built from it.
+pub(crate) async fn exhausted_undecodable_row_is_dead_lettered_by_the_sweep<B: Backend>(backend: &B)
+where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let store = backend.store_with_dead_letter();
+    let poison = publish_undecodable(backend, "poison@example.com").await;
+    poll_once(&store, 10, 1).await.expect("poll must succeed");
+    assert_eq!(backend.attempts(poison).await, 1);
+    backend.expire_lease(poison).await;
+
+    let swept = poll_exhausted_once(&store, 1)
+        .await
+        .expect("the sweep poll must succeed");
+
+    assert!(swept.is_empty(), "there is no envelope to hand back");
+    assert_eq!(backend.dead_letter_count(poison).await, 1);
+    assert_eq!(backend.row_count(poison).await, 0);
+}
+
+/// #330: when the dead-letter table refuses an undecodable row, the row stays
+/// in place and is deferred, and the sweep still serves the others.
+pub(crate) async fn refused_dead_letter_copy_defers_the_row_and_the_sweep_continues<B: Backend>(
+    backend: &B,
+) where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let store = backend.store_with_dead_letter();
+    let poison = publish_undecodable(backend, "poison@example.com").await;
+    poll_once(&store, 10, 1).await.expect("poll must succeed");
+    backend.expire_lease(poison).await;
+    backend.occupy_dead_letter(poison).await;
+    let stranded = strand_on_final_attempt(backend, "stranded@example.com").await;
+
+    let swept = poll_exhausted_once(&store, 1)
+        .await
+        .expect("a refused copy must not fail the sweep");
+
+    assert_eq!(swept.len(), 1, "the other stranded row must be served");
+    assert_eq!(swept[0].event_id, stranded);
+    assert_eq!(
+        backend.row_count(poison).await,
+        1,
+        "a row that could not be copied must not be deleted"
+    );
+    assert!(
+        backend.is_retry_deferred(poison).await,
+        "the refused row must not be swept again on every cycle"
     );
 }

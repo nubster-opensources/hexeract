@@ -32,6 +32,7 @@ use hexeract_outbox::Event;
 use hexeract_outbox::Handler;
 use hexeract_outbox::OutboxError;
 use hexeract_outbox::OutboxPublisher;
+use hexeract_outbox::OutboxStore;
 use hexeract_outbox::OutboxWorker;
 use hexeract_outbox::OutboxWorkerConfig;
 use hexeract_outbox::TypedHandler;
@@ -190,6 +191,28 @@ impl Backend for SqliteBackend {
         .await
         .expect("expire lease");
     }
+
+    async fn make_undecodable(&self, event_id: Uuid) {
+        sqlx::query(
+            "UPDATE audit_outbox SET created_at = 'totally-not-a-timestamp' WHERE event_id = ?",
+        )
+        .bind(event_id)
+        .execute(&self.pool)
+        .await
+        .expect("corrupt row");
+    }
+
+    async fn occupy_dead_letter(&self, event_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO audit_outbox_dead_letter \
+             (event_id, event_type, payload, created_at, attempts, last_error) \
+             VALUES (?, 'users.registered', '{}', datetime('now'), 1, 'occupied')",
+        )
+        .bind(event_id)
+        .execute(&self.pool)
+        .await
+        .expect("occupy dead letter");
+    }
 }
 
 macro_rules! backend_scenarios {
@@ -222,9 +245,12 @@ backend_scenarios!(
     exhausted_sweep_is_fenced_on_the_attempts_it_read,
     exhausted_sweep_ignores_envelopes_that_are_not_stranded,
     exhausted_sweep_without_dead_letter_table_returns_nothing_and_keeps_the_row,
+    undecodable_rows_consume_an_attempt_and_stop_blocking_the_queue,
+    exhausted_undecodable_row_is_dead_lettered_by_the_sweep,
+    refused_dead_letter_copy_defers_the_row_and_the_sweep_continues,
 );
 
-// The two scenarios below have no equivalent on Postgres or MySQL: both store
+// The scenarios below have no equivalent on Postgres or MySQL: both store
 // timestamps in native column types, so neither an unparseable `created_at`
 // nor the SQLite-specific `datetime('now')` form can ever reach the store.
 
@@ -355,4 +381,34 @@ async fn canonical_datetime_now_created_at_is_accepted() {
         || async { backend.delivered_count(event_id).await == 1 },
     )
     .await;
+}
+
+#[tokio::test]
+async fn row_with_an_undecodable_event_id_consumes_an_attempt() {
+    // #330: the event_id itself may be what cannot be decoded, so the store
+    // must not depend on it to settle the row. Only SQLite can hold a blob that
+    // is not 16 bytes long there.
+    let backend = setup().await;
+    sqlx::query(
+        "INSERT INTO audit_outbox (event_id, event_type, payload) \
+         VALUES (x'00', 'users.registered', '{}')",
+    )
+    .execute(&backend.pool)
+    .await
+    .expect("poison row insert");
+
+    let store = backend.store();
+    let mut client = store.acquire().await.expect("acquire");
+    let mut tx = store.begin(&mut client).await.expect("begin");
+    let polled = store.poll(&mut tx, 10, 5).await.expect("poll");
+    store.commit(tx).await.expect("commit");
+
+    assert!(polled.is_empty());
+    let (attempts, has_retry): (i64, bool) =
+        sqlx::query_as("SELECT attempts, next_retry_at IS NOT NULL FROM audit_outbox")
+            .fetch_one(&backend.pool)
+            .await
+            .expect("row probe");
+    assert_eq!(attempts, 1);
+    assert!(has_retry);
 }
