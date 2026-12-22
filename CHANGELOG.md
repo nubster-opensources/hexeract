@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Changed
+
+- CI: pull requests are no longer reviewed by an external AI model, and their content is no longer sent to one. The `Secret scan` job stays and now runs in its own `secret-scan.yml` workflow.
+
 ### Fixed
 
 - `hexeract-bus-rabbitmq`: **breaking behaviour change.** `RabbitMqWorkerBuilder::build` now refuses a worker that sets `envelope_security` under `AckMode::Manual` with a `max_attempts` above one, the default of 5 included, and returns `BusError::Internal`. A signed delivery retried through the `<queue>.retry` wait queue comes back with broker-added headers and a different routing key, so it fails verification and is quarantined as poison, or dropped without a dead-letter queue: the configuration lost messages on the first handler failure. The refusal holds under both verification policies, since a signed delivery is verified even under the opt-out. `AckMode::AckOnReceive` and `AckMode::Unacknowledged` never retry and are unaffected. Migration: add `.max_attempts(1)` to every worker that calls `.envelope_security(..)`. The guard goes away once authenticated deliveries can use the retry path (#514). (#668)
