@@ -19,6 +19,12 @@ updates:
       include: "scope"
     labels:
       - "kind:chore"
+    ignore:
+      # inventory 0.3.26 and 0.3.27 emit a cfg on target_os = "qnx", which
+      # Rust 1.94 does not know: builds fail under -D warnings. Remove this
+      # rule when the pinned toolchain accepts the value.
+      - dependency-name: "inventory"
+        versions: [">= 0.3.26, < 0.3.28"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
