@@ -1,4 +1,4 @@
-# Secret-scan configuration for the gate in `.github/workflows/ai-review.yml`.
+# Secret-scan configuration for `.github/workflows/secret-scan.yml`.
 #
 # Starts from gitleaks' default rules. The only exception is the disposable TLS
 # material the RabbitMQ integration tests run against: an unencrypted private
