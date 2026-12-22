@@ -638,6 +638,44 @@ impl Dialect {
         format!("SELECT event_id FROM {qtable} WHERE (event_id, attempts) IN ({pairs}) FOR UPDATE")
     }
 
+    /// `UPDATE {qtable} SET next_retry_at = NULL, attempts = attempts - 1 WHERE
+    /// (event_id, attempts) IN (...)`.
+    ///
+    /// Undoes [`Self::claim_sql`] for envelopes that were never dispatched: they
+    /// become claimable at once and get the attempt back. Each row is matched
+    /// on the `attempts` value its claim wrote, so an envelope a newer owner
+    /// claimed is left untouched. `attempts > 0` keeps the counter from going
+    /// negative on a row that was never claimed.
+    ///
+    /// Postgres binds two parallel arrays (`$1` UUIDs, `$2` integers); MySQL and
+    /// SQLite bind one `(event_id, attempts)` pair per envelope.
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mysql", feature = "sqlite")),
+        allow(dead_code)
+    )]
+    pub(crate) fn release_sql(self, table: &str, n: usize) -> String {
+        let qtable = self.quote_identifier(table);
+        let update = format!("UPDATE {qtable} SET next_retry_at = NULL, attempts = attempts - 1");
+        let unsettled = "attempts > 0 AND delivered_at IS NULL";
+        match self {
+            Self::Postgres => format!(
+                "{update} FROM UNNEST($1::uuid[], $2::int4[]) \
+                     AS claimed(claimed_event_id, claimed_attempts) \
+                 WHERE event_id = claimed.claimed_event_id \
+                   AND attempts = claimed.claimed_attempts \
+                   AND {unsettled}"
+            ),
+            Self::MySql => {
+                let pairs = self.claim_pairs_from(1, n);
+                format!("{update} WHERE (event_id, attempts) IN ({pairs}) AND {unsettled}")
+            }
+            Self::Sqlite => {
+                let pairs = self.claim_pairs_from(1, n);
+                format!("{update} WHERE (event_id, attempts) IN (VALUES {pairs}) AND {unsettled}")
+            }
+        }
+    }
+
     /// `(?, ?), (?, ?), ...`: `n` placeholder pairs, the first numbered `first`.
     fn claim_pairs_from(self, first: usize, n: usize) -> String {
         (0..n)
@@ -1129,6 +1167,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn release_sql_gives_the_attempt_back_under_the_claim_fence() {
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let sql = dialect.release_sql("audit_outbox", 2);
+            assert!(
+                sql.contains("SET next_retry_at = NULL, attempts = attempts - 1"),
+                "{dialect:?}: {sql}"
+            );
+            assert!(
+                sql.ends_with("AND attempts > 0 AND delivered_at IS NULL"),
+                "{dialect:?}: {sql}"
+            );
+        }
+        assert!(
+            Dialect::Postgres
+                .release_sql("audit_outbox", 2)
+                .contains("attempts = claimed.claimed_attempts")
+        );
+        assert!(
+            Dialect::MySql
+                .release_sql("audit_outbox", 2)
+                .contains("(event_id, attempts) IN ((?, ?), (?, ?))")
+        );
+        assert!(
+            Dialect::Sqlite
+                .release_sql("audit_outbox", 2)
+                .contains("(event_id, attempts) IN (VALUES (?, ?), (?, ?))")
+        );
     }
 
     #[test]

@@ -83,6 +83,8 @@ backend_scenarios!(
     ack_round_trips_the_claimed_lease,
     ack_with_a_stale_lease_is_rejected_after_reclaim,
     dead_letter_exhausted_sweeps_crash_exhausted_schedules,
+    release_makes_claimed_occurrences_claimable_at_once,
+    release_with_a_stale_lease_changes_nothing,
 );
 
 /// Two workers claiming concurrently partition the due occurrences via the

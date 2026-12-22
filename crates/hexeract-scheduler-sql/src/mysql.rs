@@ -362,6 +362,21 @@ impl ScheduleStore for MySqlScheduleStore {
         Ok(result.rows_affected())
     }
 
+    async fn release(&self, claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        let sql = statements::release_sql(DIALECT, &self.table_name, claims.len());
+        let mut query = sqlx::query(AssertSqlSafe(sql));
+        for (schedule_id, lease) in claims {
+            query = query
+                .bind(*schedule_id)
+                .bind(timestamp::to_primitive_utc(*lease));
+        }
+        let result = query.execute(&self.pool).await.map_err(database_error)?;
+        Ok(result.rows_affected())
+    }
+
     async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.cancel_sql.clone()))
             .bind(schedule_id)

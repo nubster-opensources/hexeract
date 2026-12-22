@@ -288,6 +288,36 @@ pub(crate) fn dead_letter_exhausted_sql(dialect: Dialect, table: &str) -> String
     )
 }
 
+/// Undo the claim of `n` occurrences that were never dispatched: release the
+/// lease and give the attempt back.
+///
+/// Each row is matched on the `(schedule_id, leased_until)` pair its claim
+/// stamped; see [`mark_delivered_sql`] for the fencing rationale. `attempts > 0`
+/// keeps the counter from going negative. PostgreSQL binds two parallel arrays
+/// (`$1` UUIDs, `$2` timestamps); MySQL and SQLite bind one pair per occurrence.
+pub(crate) fn release_sql(dialect: Dialect, table: &str, n: usize) -> String {
+    let qtable = dialect.quote_identifier(table);
+    let update = format!("UPDATE {qtable} SET leased_until = NULL, attempts = attempts - 1");
+    let unsettled = "attempts > 0 \
+           AND delivered_at IS NULL AND cancelled_at IS NULL AND dead_lettered_at IS NULL";
+    let pairs = vec!["(?, ?)"; n].join(", ");
+    match dialect {
+        Dialect::Postgres => format!(
+            "{update} FROM UNNEST($1::uuid[], $2::timestamptz[]) \
+                 AS claimed(claimed_schedule_id, claimed_lease) \
+             WHERE schedule_id = claimed.claimed_schedule_id \
+               AND leased_until = claimed.claimed_lease \
+               AND {unsettled}"
+        ),
+        Dialect::Sqlite => {
+            format!(
+                "{update} WHERE (schedule_id, leased_until) IN (VALUES {pairs}) AND {unsettled}"
+            )
+        }
+        _ => format!("{update} WHERE (schedule_id, leased_until) IN ({pairs}) AND {unsettled}"),
+    }
+}
+
 /// Cancel a schedule, only if it is not already terminal or cancelled.
 ///
 /// The store treats a zero row count as either "not found" or "already
@@ -529,6 +559,30 @@ mod tests {
                     "{dialect:?} ack must not revive a terminal or cancelled schedule: {sql}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn release_gives_the_attempt_back_under_the_lease_fence() {
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let sql = release_sql(dialect, "scheduled_messages", 2);
+            assert!(
+                sql.contains("SET leased_until = NULL, attempts = attempts - 1"),
+                "{dialect:?}: {sql}"
+            );
+            assert!(
+                sql.contains("attempts > 0")
+                    && sql.contains("delivered_at IS NULL")
+                    && sql.contains("cancelled_at IS NULL")
+                    && sql.contains("dead_lettered_at IS NULL"),
+                "{dialect:?}: {sql}"
+            );
+            let fence = match dialect {
+                Dialect::Postgres => "leased_until = claimed.claimed_lease",
+                Dialect::Sqlite => "(schedule_id, leased_until) IN (VALUES (?, ?), (?, ?))",
+                _ => "(schedule_id, leased_until) IN ((?, ?), (?, ?))",
+            };
+            assert!(sql.contains(fence), "{dialect:?}: {sql}");
         }
     }
 

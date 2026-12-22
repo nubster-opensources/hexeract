@@ -64,15 +64,18 @@ pub trait OutboxStore: Send + Sync + 'static {
     async fn mark_failed<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid, error: &str, retry_in: Duration, claimed_attempt: u32) -> Result<bool, OutboxError>;
     async fn commit<'a>(&self, tx: Self::Tx<'a>) -> Result<(), OutboxError>;
 
-    // Default implementations; SQL backends override both.
+    // Default implementations; the SQL backends override them.
     async fn mark_dead_lettered<'a>(&self, tx: &mut Self::Tx<'a>, event_id: Uuid, error: &str, claimed_attempt: u32) -> Result<bool, OutboxError> { Ok(true) }
     async fn claim<'a>(&self, tx: &mut Self::Tx<'a>, claims: &[(Uuid, u32)], lease_for: Duration) -> Result<Vec<Uuid>, OutboxError> { /* every candidate */ }
+    async fn release<'a>(&self, tx: &mut Self::Tx<'a>, claims: &[(Uuid, u32)]) -> Result<u64, OutboxError> { Ok(0) }
 }
 ```
 
 Settling an envelope is fenced on the attempt number its claim wrote (new in 0.7.0). `claim` advances `attempts` by one and takes a soft lease; `claims` pairs each candidate `event_id` with the `attempts` value `poll` read, and the update applies only while the stored value still equals it. `claim` returns the identifiers it actually claimed, and the worker dispatches only those. The three settlement methods take that `claimed_attempt` and return a boolean: `true` means the write applied, `false` means a newer owner holds the envelope (the lease was lost), which is not an error and leaves the newer outcome untouched. A backend that does not override `claim` takes no lease and has no fence: the default `claim` returns every candidate and the settlements ignore `claimed_attempt` and return `true`. The default `mark_dead_lettered` returns `true` as well, which for a backend that does override `claim` still does not excuse it from checking the fence on its own writes.
 
 `mark_failed` receives `retry_in: Duration`, a relative duration from now that the backend adds to the database clock when scheduling the next attempt. It does not advance the attempt counter; `claim` does. `mark_dead_lettered` is called by the worker only after `mark_failed` returned `true`, within the same transaction.
+
+`release` gives back claimed envelopes that were never dispatched, when the worker is cancelled in the middle of a batch: they become claimable at once and `attempts` goes back to its value before the claim. `claims` pairs each `event_id` with its `claimed_attempt`, and the fence applies as for a settlement. The next claim writes the same `claimed_attempt` again, so a caller must release only envelopes it never dispatched, must not settle them afterwards, and must not repeat a release that failed or timed out. The default implementation releases nothing, and the envelopes then wait for their lease.
 
 Implemented through `async_trait` (boxed futures) to work around `rust-lang/rust#100013` until GAT inference for HRTB lands.
 

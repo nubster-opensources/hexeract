@@ -12,6 +12,8 @@ The scheduler dispatches a due occurrence to its sink at least once, never exact
 
 The lease duration is a `SchedulerWorkerConfig` setting (`lease`, 300 seconds by default, sized to cover `batch_size` times `dispatch_timeout`) passed into `claim_due` on every poll cycle. It exists specifically for the crash case: a worker that dies mid-dispatch never releases its claim explicitly, so the store instead waits out `leased_until` and then lets the occurrence be claimed again. Because the attempt counter is advanced at claim time and not only on failure, a crash-and-reclaim cycle still counts against the attempt budget, so a poison occurrence eventually reaches `max_attempts` instead of being retried forever.
 
+A graceful shutdown is different: a worker cancelled in the middle of a batch gives the occurrences it has not dispatched back with `ScheduleStore::release`, so they are claimable at once and keep their full attempt budget. The lease expiry remains the fallback when that call does not succeed.
+
 ## Idempotence with OccurrenceId
 
 `OccurrenceId::derive(schedule_id, scheduled_for)` computes a stable identifier for one firing of a schedule: a `UUIDv5` built from the schedule's `Uuid` and the signed offset of `scheduled_for` from the Unix epoch. The same schedule firing at the same instant always derives the same `OccurrenceId`, across processes and across a redelivery caused by a lease expiry. `LeasedOccurrence::occurrence_id()` exposes it for a claimed occurrence.

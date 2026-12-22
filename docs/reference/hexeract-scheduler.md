@@ -91,6 +91,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
     async fn mark_failed(&self, schedule_id: Uuid, retry_in: Duration, error: &str, lease: SystemTime) -> Result<bool, SchedulerError>;
     async fn mark_dead_lettered(&self, schedule_id: Uuid, error: &str, lease: SystemTime) -> Result<bool, SchedulerError>;
     async fn dead_letter_exhausted(&self) -> Result<u64, SchedulerError>;
+    // Default implementation: releases nothing. Implement it as an `async fn`.
+    fn release(&self, claims: &[(Uuid, SystemTime)]) -> impl Future<Output = Result<u64, SchedulerError>> + Send;
     async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError>;
     async fn set_paused(&self, schedule_id: Uuid, paused: bool) -> Result<(), SchedulerError>;
     async fn inspect(&self, schedule_id: Uuid) -> Result<Option<ScheduleSnapshot>, SchedulerError>;

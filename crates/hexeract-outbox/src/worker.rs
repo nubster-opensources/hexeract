@@ -210,6 +210,38 @@ pub trait OutboxStore: Send + Sync + 'static {
     ) -> Result<Vec<Uuid>, OutboxError> {
         Ok(claims.iter().map(|(event_id, _)| *event_id).collect())
     }
+
+    /// Give back claimed envelopes that were never dispatched.
+    ///
+    /// The worker calls this once, when it is cancelled in the middle of a
+    /// batch, with every envelope it has not dispatched. `claims` pairs each
+    /// `event_id` with its `claimed_attempt`, the attempt number this caller's
+    /// [`Self::claim`] wrote. A released envelope is claimable at once and its
+    /// `attempts` goes back to the value it had before the claim, so a shutdown
+    /// does not consume its retry budget.
+    ///
+    /// The update applies to a row only while its stored `attempts` still
+    /// equals `claimed_attempt` and the envelope is not delivered. Returns the
+    /// number of envelopes released; a lower count than `claims` means that
+    /// newer owners hold the others, which is not an error.
+    ///
+    /// # Single use
+    ///
+    /// Releasing makes the fence value available again: the next claim writes
+    /// the same `claimed_attempt`. The caller must therefore release only
+    /// envelopes it never dispatched, must not settle them afterwards, and must
+    /// not repeat a release that failed or timed out.
+    ///
+    /// The default implementation releases nothing: the envelopes wait for
+    /// their lease to expire and keep the attempt the claim counted, so
+    /// existing implementors compile unchanged.
+    async fn release<'a>(
+        &self,
+        _tx: &mut Self::Tx<'a>,
+        _claims: &[(Uuid, u32)],
+    ) -> Result<u64, OutboxError> {
+        Ok(0)
+    }
 }
 
 /// Type-erased handler that the worker dispatches to.
@@ -452,10 +484,10 @@ where
     /// envelopes of a claimed batch. The envelope in flight is settled first,
     /// so a shutdown waits for at most one handler, itself bounded by
     /// [`OutboxWorkerConfig::dispatch_timeout`]. The envelopes of the batch not
-    /// yet dispatched stay under their soft lease and become claimable again
-    /// once it expires. The claim has already counted an attempt for each of
-    /// them, so one that was claimed for its last attempt is dead-lettered by
-    /// a later sweep instead of being dispatched.
+    /// yet dispatched are then given back with [`OutboxStore::release`], within
+    /// 5 seconds. If the release fails, times out or is not supported by the
+    /// store, they stay under their soft lease until it expires and keep the
+    /// attempt counted by the claim.
     ///
     /// Typical usage:
     ///
@@ -573,10 +605,7 @@ where
             // cancelled token, turning healthy envelopes into failed attempts
             // (#332).
             if cancel.is_cancelled() {
-                tracing::info!(
-                    undispatched = count - dispatched,
-                    "outbox worker cancelled mid-batch; leaving the remaining envelopes to their lease"
-                );
+                self.release_undispatched(&envelopes[dispatched..]).await;
                 break;
             }
             // Isolate per-envelope settle failures: a transient DB error while
@@ -594,6 +623,45 @@ where
         }
 
         Ok(count)
+    }
+
+    /// Give the undispatched tail of a cancelled batch back to the store.
+    ///
+    /// Best effort and never retried: a failure is logged and the lease expiry
+    /// stays the fallback, so a slow database cannot hold the shutdown for
+    /// longer than [`RELEASE_TIMEOUT`].
+    async fn release_undispatched(&self, envelopes: &[OutboxEnvelope]) {
+        let undispatched = envelopes.len();
+        let claims: Vec<(Uuid, u32)> = envelopes
+            .iter()
+            .map(|envelope| (envelope.event_id, envelope.attempts + 1))
+            .collect();
+        match tokio::time::timeout(RELEASE_TIMEOUT, self.release(&claims)).await {
+            Ok(Ok(released)) => tracing::info!(
+                undispatched,
+                released,
+                "outbox worker cancelled mid-batch; undispatched envelopes not released wait for their lease"
+            ),
+            Ok(Err(err)) => tracing::warn!(
+                undispatched,
+                error = ?err,
+                "failed to release undispatched outbox envelopes; they wait for their lease"
+            ),
+            Err(_elapsed) => tracing::warn!(
+                undispatched,
+                timeout = ?RELEASE_TIMEOUT,
+                "timed out releasing undispatched outbox envelopes; they wait for their lease"
+            ),
+        }
+    }
+
+    /// Release `claims` in a transaction of its own.
+    async fn release(&self, claims: &[(Uuid, u32)]) -> Result<u64, OutboxError> {
+        let mut client = self.store.acquire().await?;
+        let mut tx = self.store.begin(&mut client).await?;
+        let released = self.store.release(&mut tx, claims).await?;
+        self.store.commit(tx).await?;
+        Ok(released)
     }
 
     /// Move envelopes stranded on their final attempt to the dead-letter store.
@@ -785,6 +853,9 @@ where
         }
     }
 }
+
+/// Upper bound on giving back the undispatched envelopes of a cancelled batch.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reason recorded when an envelope is dead-lettered by the exhausted sweep.
 const EXHAUSTED_WITHOUT_SETTLEMENT: &str =
@@ -1140,10 +1211,23 @@ mod tests {
         /// When set, `mark_delivered` returns an error for this event id once,
         /// simulating a transient ack failure (used to test batch isolation).
         fail_mark_delivered_for: Arc<Mutex<Option<Uuid>>>,
+        /// `(event_id, claimed_attempt)` pairs of each `release` call.
+        releases: Arc<Mutex<Vec<ReleasedClaims>>>,
+        release_outcome: Arc<Mutex<ReleaseOutcome>>,
         /// Completed poll cycles, so a test can wait for the worker to have
         /// actually run instead of sleeping for a duration it guessed.
         polls: Arc<AtomicUsize>,
         polled: Arc<Notify>,
+    }
+
+    type ReleasedClaims = Vec<(Uuid, u32)>;
+
+    /// What `MockStore::release` does once it has recorded the call.
+    #[derive(Clone, Copy)]
+    enum ReleaseOutcome {
+        Succeed,
+        Fail,
+        Hang,
     }
 
     impl MockStore {
@@ -1159,6 +1243,8 @@ mod tests {
                 fail_poll_exhausted: Arc::new(AtomicBool::new(false)),
                 dead_letter_fences: Arc::new(Mutex::new(Vec::new())),
                 fail_mark_delivered_for: Arc::new(Mutex::new(None)),
+                releases: Arc::new(Mutex::new(Vec::new())),
+                release_outcome: Arc::new(Mutex::new(ReleaseOutcome::Succeed)),
                 polls: Arc::new(AtomicUsize::new(0)),
                 polled: Arc::new(Notify::new()),
             }
@@ -1317,6 +1403,20 @@ mod tests {
             let event_ids: Vec<Uuid> = claims.iter().map(|(event_id, _)| *event_id).collect();
             self.claimed.lock().unwrap().extend_from_slice(&event_ids);
             Ok(event_ids)
+        }
+
+        async fn release<'a>(
+            &self,
+            _tx: &mut Self::Tx<'a>,
+            claims: &[(Uuid, u32)],
+        ) -> Result<u64, OutboxError> {
+            self.releases.lock().unwrap().push(claims.to_vec());
+            let outcome = *self.release_outcome.lock().unwrap();
+            match outcome {
+                ReleaseOutcome::Succeed => Ok(claims.len() as u64),
+                ReleaseOutcome::Fail => Err(OutboxError::PoolTimeout),
+                ReleaseOutcome::Hang => std::future::pending().await,
+            }
         }
     }
 
@@ -1699,13 +1799,14 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn worker_stops_dispatching_the_batch_once_cancelled() {
+    /// Run a worker over a batch of three, whose first dispatch cancels it, and
+    /// return the event ids and the number of handler calls.
+    async fn cancel_during_first_of_three(store: &MockStore) -> (Vec<Uuid>, usize) {
         let envelopes: Vec<OutboxEnvelope> = (1..=3)
             .map(|n| fresh_envelope(Uuid::from_u128(n)))
             .collect();
         let event_ids: Vec<Uuid> = envelopes.iter().map(|e| e.event_id).collect();
-        let store = MockStore::new(envelopes);
+        *store.pending.lock().unwrap() = envelopes;
         let cancel = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let handler: Arc<dyn ErasedHandler> = Arc::new(TypedHandler::new(CancellingHandler {
@@ -1719,13 +1820,20 @@ mod tests {
         );
 
         worker.run(cancel).await.unwrap();
+        (event_ids, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_stops_dispatching_the_batch_once_cancelled() {
+        let store = MockStore::new(Vec::new());
+        let (event_ids, calls) = cancel_during_first_of_three(&store).await;
 
         assert_eq!(
             store.claimed.lock().unwrap().as_slice(),
             event_ids.as_slice(),
             "the whole batch must have been claimed for the test to mean anything"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls, 1);
         assert_eq!(
             store.delivered.lock().unwrap().as_slice(),
             &event_ids[..1],
@@ -1736,6 +1844,44 @@ mod tests {
             "an envelope that was never dispatched must not be recorded as failed"
         );
         assert!(store.dead_lettered.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_releases_exactly_the_undispatched_envelopes_in_one_call() {
+        let store = MockStore::new(Vec::new());
+        let (event_ids, _) = cancel_during_first_of_three(&store).await;
+
+        assert_eq!(
+            store.releases.lock().unwrap().as_slice(),
+            &[vec![(event_ids[1], 1), (event_ids[2], 1)]],
+            "the release must carry the attempt number the claim wrote"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_stops_cleanly_and_does_not_retry_when_the_release_fails() {
+        let store = MockStore::new(Vec::new());
+        *store.release_outcome.lock().unwrap() = ReleaseOutcome::Fail;
+
+        cancel_during_first_of_three(&store).await;
+
+        assert_eq!(store.releases.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_release_does_not_hold_the_shutdown() {
+        let store = MockStore::new(Vec::new());
+        *store.release_outcome.lock().unwrap() = ReleaseOutcome::Hang;
+        let started = tokio::time::Instant::now();
+
+        cancel_during_first_of_three(&store).await;
+
+        assert_eq!(store.releases.lock().unwrap().len(), 1);
+        assert!(
+            started.elapsed() < RELEASE_TIMEOUT + Duration::from_secs(1),
+            "worker took {:?} to stop",
+            started.elapsed()
+        );
     }
 
     /// Handler that never resolves, used to prove `dispatch_timeout` is

@@ -489,6 +489,27 @@ impl OutboxStore for PgOutboxStore {
             .map_err(database_error)?;
         Ok(in_claim_order(claims, &obtained))
     }
+
+    async fn release<'a>(
+        &self,
+        tx: &mut Self::Tx<'a>,
+        claims: &[(Uuid, u32)],
+    ) -> Result<u64, OutboxError> {
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        let bindable = bindable_claims(claims)?;
+        let sql = DIALECT.release_sql(&self.table_name, bindable.len());
+        let event_ids: Vec<Uuid> = bindable.iter().map(|(event_id, _)| *event_id).collect();
+        let attempts: Vec<i32> = bindable.iter().map(|(_, attempts)| *attempts).collect();
+        let result = sqlx::query(AssertSqlSafe(sql))
+            .bind(&event_ids)
+            .bind(&attempts)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+        Ok(result.rows_affected())
+    }
 }
 
 /// PostgreSQL implementation of [`OutboxPublisher`] backed by `sqlx::PgPool`.

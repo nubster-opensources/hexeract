@@ -502,6 +502,24 @@ impl OutboxStore for SqliteOutboxStore {
             .map_err(database_error)?;
         Ok(in_claim_order(claims, &obtained))
     }
+
+    async fn release<'a>(
+        &self,
+        tx: &mut Self::Tx<'a>,
+        claims: &[(Uuid, u32)],
+    ) -> Result<u64, OutboxError> {
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        let bindable = bindable_claims(claims)?;
+        let sql = DIALECT.release_sql(&self.table_name, bindable.len());
+        let mut query = sqlx::query(AssertSqlSafe(sql));
+        for (event_id, attempts) in &bindable {
+            query = query.bind(*event_id).bind(*attempts);
+        }
+        let result = query.execute(&mut **tx).await.map_err(database_error)?;
+        Ok(result.rows_affected())
+    }
 }
 
 /// SQLite implementation of [`OutboxPublisher`] backed by `sqlx::SqlitePool`.

@@ -85,11 +85,11 @@ Idempotency is not optional. The recommended pattern is to write the side effect
 All three workers honour cooperative cancellation:
 
 1. Caller flips the `CancellationToken`.
-2. `OutboxWorker` and `SchedulerWorker` settle the message in flight, leave the rest of the claimed batch undispatched and exit the loop. The wait is bounded by one `dispatch_timeout`, not by the whole batch.
+2. `OutboxWorker` and `SchedulerWorker` settle the message in flight, give the rest of the claimed batch back and exit the loop. The wait is bounded by one `dispatch_timeout`, not by the whole batch.
 3. `RabbitMqWorker` stops consuming. A handler dispatched inline (an acknowledged mode, or `no_ack` without `max_buffered`) resolves through the handler, the worker sends the ack or nack, then exits the consume loop. The `no_ack` handlers it spawned (bounded by `max_buffered`) are drained for at most the shutdown grace period, 30 seconds by default, tunable with `shutdown_grace`.
 4. `run` returns `Ok(())` when every handler finished in time, and the `JoinHandle` resolves. Handlers still running when the grace period expires are aborted and `run` returns `BusError::ShutdownDrainTimedOut`.
 
-The messages an `OutboxWorker` or a `SchedulerWorker` leaves undispatched stay under their lease (300 seconds for a full batch with the defaults) and are claimed again once it expires. The claim already counted an attempt for each of them, so a message claimed for its last attempt is moved to the dead-letter state by a later sweep without having been dispatched on that attempt. Size `max_attempts` with restarts in mind, and avoid `max_attempts = 1` with a `batch_size` above one.
+The messages an `OutboxWorker` or a `SchedulerWorker` leaves undispatched are given back to the store in one call: they are claimable at once and the attempt counted by the claim is returned. The call is bounded to 5 seconds, which adds to the shutdown time above, and is never retried. If it fails, times out, or the store does not implement `release`, those messages stay under their lease (300 seconds for a full batch with the defaults) and keep the attempt, so one claimed for its last attempt is moved to the dead-letter state by a later sweep.
 
 Every delivery receives a child of the worker's token as `ctx.cancellation`, so a handler that selects on it sees the shutdown and can give up its work inside the grace period. Under `AckMode::Manual`, a handler that returns an error because it was cancelled follows the retry path, so the delivery is not lost. `AckMode::Unacknowledged` stays at-most-once even with a managed shutdown: the message an aborted handler was working on is already gone from the broker.
 

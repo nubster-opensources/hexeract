@@ -208,6 +208,38 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// Returns [`SchedulerError::Database`] if the backend fails to update.
     async fn dead_letter_exhausted(&self) -> Result<u64, SchedulerError>;
 
+    /// Give back claimed occurrences that were never dispatched.
+    ///
+    /// The worker calls this once, when it is cancelled in the middle of a
+    /// batch, with every occurrence it has not dispatched. `claims` pairs each
+    /// `schedule_id` with the `lease` its claim stamped
+    /// ([`LeasedOccurrence::leased_until`]). A released occurrence is claimable
+    /// at once and its attempt counter goes back to the value it had before the
+    /// claim, so a shutdown does not consume its attempt budget.
+    ///
+    /// Applies to a schedule only when it is still `Pending` and
+    /// `leased_until` still equals `lease`; see the trait-level fencing
+    /// documentation. Returns the number of occurrences released; a lower count
+    /// than `claims` means that the others were reclaimed or settled in the
+    /// meantime, which is not an error. The caller must not settle an
+    /// occurrence it has released.
+    ///
+    /// The default implementation releases nothing: the occurrences wait for
+    /// their lease to expire and keep the attempt the claim counted, so
+    /// existing implementors compile unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError::Database`] if the backend fails to update.
+    // Spelled without `async fn` because `trait_variant` does not support a
+    // default body on one. Implementors can still write `async fn release`.
+    fn release(
+        &self,
+        _claims: &[(Uuid, SystemTime)],
+    ) -> impl Future<Output = Result<u64, SchedulerError>> + Send {
+        async { Ok(0) }
+    }
+
     /// Cancel a schedule, excluding it from future claims.
     ///
     /// A no-op when the schedule is already in a terminal state (delivered,
