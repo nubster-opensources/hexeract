@@ -94,6 +94,25 @@ pub enum OutboxError {
         timeout: Duration,
     },
 
+    /// The handler panicked while processing an envelope.
+    ///
+    /// The worker catches the panic around each handler invocation and treats
+    /// it as a failed attempt (recorded via [`crate::OutboxStore::mark_failed`]
+    /// and retried or dead-lettered like any other error), so a single
+    /// poisonous event does not end the worker. The message is the panic
+    /// payload when it is a `&str` or a `String`, and `unknown panic payload`
+    /// otherwise. Nothing is caught when the binary is built with
+    /// `panic = "abort"`.
+    #[error("handler for event {event_id} ({event_type}) panicked: {message}")]
+    HandlerPanicked {
+        /// Identifier of the event whose handler panicked.
+        event_id: Uuid,
+        /// The event type read from the envelope.
+        event_type: String,
+        /// The panic message recovered from the payload.
+        message: String,
+    },
+
     /// An invariant of the outbox machinery was violated.
     ///
     /// Signals a bug in the framework itself, not a recoverable error.
