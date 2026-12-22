@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use hexeract_outbox::OutboxError;
 
 use crate::validate::validate_table_name;
@@ -149,6 +151,14 @@ CREATE INDEX IF NOT EXISTS idx_{{table}}_subject
     WHERE subject_id IS NOT NULL;
 ";
 
+/// Delay before a row that could not be decoded is read again.
+///
+/// The store settles such a row itself, without the backoff configured on the
+/// worker, which it does not know. The delay is fixed: long enough that a bad
+/// row neither occupies a batch slot nor logs on every cycle, short enough that
+/// a row unreadable only during a rolling deployment is picked up again soon.
+pub(crate) const UNDECODABLE_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 /// SQL dialect differences absorbed by the backend stores.
 ///
 /// A [`Dialect`] knows how to render the four statements the outbox needs
@@ -296,7 +306,7 @@ impl Dialect {
             ""
         };
         format!(
-            "SELECT event_id, event_type, payload, subject_id, created_at, \
+            "SELECT id, event_id, event_type, payload, subject_id, created_at, \
                     attempts, last_error, next_retry_at \
              FROM {qtable} \
              WHERE delivered_at IS NULL \
@@ -353,6 +363,28 @@ impl Dialect {
              SET last_error = {last_error}, next_retry_at = {next_retry_at} \
              WHERE event_id = {event_id} AND attempts = {claimed_attempt} \
                AND delivered_at IS NULL"
+        )
+    }
+
+    /// Consume one attempt of a row that could not be decoded, and defer it.
+    ///
+    /// Parameters: the error, the delay, the `id` of the row. The row is
+    /// matched on its primary key because its `event_id` may be the very column
+    /// that does not decode. Unlike [`Self::mark_failed_sql`] this increments
+    /// `attempts`: no claim precedes it, since there is no envelope to claim.
+    ///
+    /// It carries no fence and must run in the transaction that polled the row,
+    /// whose lock (or snapshot, on SQLite) keeps other workers away from it.
+    pub(crate) fn fail_undecodable_sql(self, table: &str) -> String {
+        let qtable = self.quote_identifier(table);
+        let last_error = self.placeholder(1);
+        let next_retry_at = self.now_plus_interval_expr(2);
+        let id = self.placeholder(3);
+        format!(
+            "UPDATE {qtable} \
+             SET attempts = attempts + 1, last_error = {last_error}, \
+                 next_retry_at = {next_retry_at} \
+             WHERE id = {id} AND delivered_at IS NULL"
         )
     }
 
@@ -462,17 +494,29 @@ impl Dialect {
     /// copy. Parameter 2 is the event id; the order follows the text, which is
     /// what positional `?` placeholders bind by.
     pub(crate) fn insert_dead_letter_sql(self, main: &str, dlq: &str) -> String {
+        self.copy_to_dead_letter_statement(main, dlq, "event_id")
+    }
+
+    /// Same copy as [`Self::insert_dead_letter_sql`], with the row matched on
+    /// its primary key (parameter 2): used for a row that does not decode.
+    pub(crate) fn insert_undecodable_dead_letter_sql(self, main: &str, dlq: &str) -> String {
+        self.copy_to_dead_letter_statement(main, dlq, "id")
+    }
+
+    /// Shared body of the two dead-letter copies; `key` is the column that
+    /// identifies the row.
+    fn copy_to_dead_letter_statement(self, main: &str, dlq: &str, key: &str) -> String {
         let qmain = self.quote_identifier(main);
         let qdlq = self.quote_identifier(dlq);
         let reason = self.placeholder(1);
-        let event_id = self.placeholder(2);
+        let key_value = self.placeholder(2);
         format!(
             "INSERT INTO {qdlq} \
              (event_id, event_type, payload, subject_id, created_at, attempts, last_error) \
              SELECT event_id, event_type, payload, subject_id, created_at, attempts, \
                     COALESCE(last_error, {reason}) \
              FROM {qmain} \
-             WHERE event_id = {event_id}"
+             WHERE {key} = {key_value}"
         )
     }
 
@@ -496,6 +540,15 @@ impl Dialect {
              WHERE event_id = {event_id} AND attempts = {claimed_attempt} \
                AND delivered_at IS NULL"
         )
+    }
+
+    /// Removes from the main table a row that does not decode, once copied to
+    /// the dead-letter table. Parameter 1 is its `id`. Same transaction
+    /// requirement as [`Self::fail_undecodable_sql`].
+    pub(crate) fn delete_undecodable_sql(self, table: &str) -> String {
+        let qtable = self.quote_identifier(table);
+        let id = self.placeholder(1);
+        format!("DELETE FROM {qtable} WHERE id = {id} AND delivered_at IS NULL")
     }
 
     /// Claim SQL: one conditional statement for the whole batch.
@@ -699,6 +752,36 @@ mod tests {
                 sql.contains(&format!("COALESCE(last_error, {})", dialect.placeholder(1))),
                 "{dialect:?} must not copy a NULL into the NOT NULL column: {sql}"
             );
+        }
+    }
+
+    #[test]
+    fn undecodable_rows_are_settled_by_primary_key() {
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let poll = dialect.poll_sql("audit_outbox");
+            assert!(poll.starts_with("SELECT id, "), "{dialect:?}: {poll}");
+
+            let fail = dialect.fail_undecodable_sql("audit_outbox");
+            assert!(fail.contains("attempts = attempts + 1"), "{fail}");
+            assert!(
+                fail.contains(&format!("WHERE id = {}", dialect.placeholder(3))),
+                "{fail}"
+            );
+            assert!(fail.contains("delivered_at IS NULL"), "{fail}");
+
+            let copy =
+                dialect.insert_undecodable_dead_letter_sql("audit_outbox", "audit_dead_letter");
+            assert!(
+                copy.ends_with(&format!("WHERE id = {}", dialect.placeholder(2))),
+                "{copy}"
+            );
+
+            let delete = dialect.delete_undecodable_sql("audit_outbox");
+            assert!(
+                delete.contains(&format!("WHERE id = {}", dialect.placeholder(1))),
+                "{delete}"
+            );
+            assert!(delete.contains("delivered_at IS NULL"), "{delete}");
         }
     }
 
