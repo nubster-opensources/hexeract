@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use hexeract_core::Notification;
+use hexeract_core::{CorrelationId, Notification};
 use hexeract_mediator::Mediator;
 use hexeract_outbox::Event;
 use serde::de::DeserializeOwned;
@@ -28,8 +28,16 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// The schedule row remains the source of truth: the dispatch itself is not
 /// persisted. A crash between publishing and acknowledgement lets the lease
 /// expire, so the occurrence is reclaimed and republished. Handlers must
-/// therefore tolerate redelivery (deduplicate on
-/// [`ScheduledMessage::occurrence_id`] when an effect must happen once).
+/// therefore tolerate redelivery.
+///
+/// # Deduplication
+///
+/// Every handler receives the occurrence id
+/// ([`ScheduledMessage::occurrence_id`]) as
+/// [`HandlerContext::correlation_id`](hexeract_core::HandlerContext), stable
+/// across redeliveries and replays: deduplicate on it when an effect must
+/// happen once. The context's message id is minted per handler and per
+/// delivery, so it cannot serve that purpose.
 pub struct MediatorSink {
     mediator: Arc<Mediator>,
     publishers: HashMap<&'static str, Box<dyn ErasedPublisher>>,
@@ -90,9 +98,9 @@ impl ScheduleSink for MediatorSink {
     /// # Errors
     ///
     /// Returns [`SchedulerError::Dispatch`] if the event type has no
-    /// registered notification or the mediator reports a handler failure, and
-    /// [`SchedulerError::Serialization`] if the stored payload cannot be
-    /// decoded.
+    /// registered notification, the mediator has no handler for it or reports
+    /// a handler failure, and [`SchedulerError::Serialization`] if the stored
+    /// payload cannot be decoded.
     async fn dispatch(&self, message: &ScheduledMessage) -> Result<(), SchedulerError> {
         let publisher = self
             .publishers
@@ -102,7 +110,13 @@ impl ScheduleSink for MediatorSink {
                     event_type: message.event_type.clone(),
                 })
             })?;
-        publisher.publish(&self.mediator, &message.payload).await
+        publisher
+            .publish(
+                &self.mediator,
+                &message.payload,
+                message.occurrence_id().as_uuid().into(),
+            )
+            .await
     }
 }
 
@@ -113,11 +127,12 @@ impl ScheduleSink for MediatorSink {
 /// `event_type`.
 trait ErasedPublisher: Send + Sync + 'static {
     /// Decode `payload` into the concrete notification and publish it through
-    /// `mediator`.
+    /// `mediator` under `correlation_id`.
     fn publish<'a>(
         &'a self,
         mediator: &'a Mediator,
         payload: &'a [u8],
+        correlation_id: CorrelationId,
     ) -> BoxFuture<'a, Result<(), SchedulerError>>;
 }
 
@@ -133,11 +148,17 @@ where
         &'a self,
         mediator: &'a Mediator,
         payload: &'a [u8],
+        correlation_id: CorrelationId,
     ) -> BoxFuture<'a, Result<(), SchedulerError>> {
         Box::pin(async move {
+            if !mediator.has_notification_handler::<N>() {
+                return Err(SchedulerError::dispatch(UnhandledEventType {
+                    event_type: N::EVENT_TYPE,
+                }));
+            }
             let notification: N = serde_json::from_slice(payload)?;
             mediator
-                .publish(notification)
+                .publish_with_correlation_id(notification, correlation_id)
                 .await
                 .map_err(SchedulerError::dispatch)
         })
@@ -150,6 +171,16 @@ where
 #[error("no notification registered for event type `{event_type}`")]
 struct UnregisteredEventType {
     event_type: String,
+}
+
+/// Returned when the mediator has no handler for the decoded notification.
+///
+/// A publish without handlers succeeds, which would mark the occurrence
+/// delivered although nothing processed it.
+#[derive(Debug, Error)]
+#[error("no notification handler registered on the mediator for event type `{event_type}`")]
+struct UnhandledEventType {
+    event_type: &'static str,
 }
 
 #[cfg(test)]
@@ -222,6 +253,26 @@ mod tests {
         }
     }
 
+    struct CorrelationRecorder {
+        seen: Arc<Mutex<Vec<uuid::Uuid>>>,
+    }
+
+    impl NotificationHandler<ReminderDue> for CorrelationRecorder {
+        type Error = HexeractError;
+
+        async fn handle(
+            &self,
+            _notification: Arc<ReminderDue>,
+            ctx: &HandlerContext,
+        ) -> Result<(), Self::Error> {
+            self.seen
+                .lock()
+                .expect("not poisoned")
+                .push(*ctx.correlation_id.as_uuid());
+            Ok(())
+        }
+    }
+
     fn reminder_message(label: &str) -> ScheduledMessage {
         let at = UNIX_EPOCH + Duration::from_secs(1_000);
         ScheduledMessage::delay(
@@ -271,6 +322,48 @@ mod tests {
             .dispatch(&reminder_message("trigger"))
             .await
             .unwrap_err();
+        assert!(
+            matches!(err, SchedulerError::Dispatch(_)),
+            "expected Dispatch, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_hands_the_occurrence_id_to_every_handler() {
+        let seen: Arc<Mutex<Vec<uuid::Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = || CorrelationRecorder {
+            seen: Arc::clone(&seen),
+        };
+        let mediator = MediatorBuilder::new()
+            .register_notification_handler::<ReminderDue, _>(recorder())
+            .register_notification_handler::<ReminderDue, _>(recorder())
+            .build()
+            .expect("valid mediator");
+        let sink = MediatorSink::builder(Arc::new(mediator))
+            .register::<ReminderDue>()
+            .build();
+
+        let message = reminder_message("standup");
+        sink.dispatch(&message).await.expect("dispatch succeeds");
+
+        let occurrence_id = message.occurrence_id().as_uuid();
+        assert_eq!(
+            seen.lock().expect("not poisoned").as_slice(),
+            [occurrence_id, occurrence_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_without_a_handler_returns_dispatch_error() {
+        let mediator = MediatorBuilder::new().build().expect("valid mediator");
+        let sink = MediatorSink::builder(Arc::new(mediator))
+            .register::<ReminderDue>()
+            .build();
+
+        let err = sink
+            .dispatch(&reminder_message("unhandled"))
+            .await
+            .expect_err("an unhandled occurrence is not delivered");
         assert!(
             matches!(err, SchedulerError::Dispatch(_)),
             "expected Dispatch, got {err:?}"

@@ -40,6 +40,7 @@ impl Mediator {
     pub async fn send_with_correlation_id<C: Command>(&self, command: C, correlation_id: CorrelationId) -> Result<C::Output, HexeractError>;
     pub async fn query<Q: Query>(&self, query: Q) -> Result<Q::Output, HexeractError>;
     pub async fn query_with_correlation_id<Q: Query>(&self, query: Q, correlation_id: CorrelationId) -> Result<Q::Output, HexeractError>;
+    pub fn has_notification_handler<N: Notification>(&self) -> bool;
     pub async fn publish<N: Notification>(&self, notification: N) -> Result<(), HexeractError>;
     pub async fn publish_with_correlation_id<N: Notification>(&self, notification: N, correlation_id: CorrelationId) -> Result<(), HexeractError>;
 }

@@ -614,6 +614,18 @@ impl Mediator {
             .await
     }
 
+    /// Whether at least one handler is registered for the notification `N`.
+    ///
+    /// [`Mediator::publish`] succeeds when nobody listens. Use this check when
+    /// an unhandled notification must be treated as a failure instead.
+    #[must_use]
+    pub fn has_notification_handler<N: Notification>(&self) -> bool {
+        self.inner
+            .notification_handlers
+            .get(&TypeId::of::<N>())
+            .is_some_and(|handlers| !handlers.is_empty())
+    }
+
     /// Publishes a [`Notification`] to every handler registered for `N` using
     /// the supplied [`CorrelationId`], preserving the causal chain across
     /// in-process dispatches.
@@ -973,6 +985,18 @@ mod tests {
             .publish(UserCreated { id: 1 })
             .await
             .expect("publish with zero handlers must succeed");
+    }
+
+    #[test]
+    fn has_notification_handler_reports_registration() {
+        let empty = MediatorBuilder::new().build().expect("empty build is ok");
+        assert!(!empty.has_notification_handler::<UserCreated>());
+
+        let mediator = MediatorBuilder::new()
+            .register_notification_handler::<UserCreated, _>(FailingNotifHandler)
+            .build()
+            .expect("build must succeed");
+        assert!(mediator.has_notification_handler::<UserCreated>());
     }
 
     #[tokio::test]

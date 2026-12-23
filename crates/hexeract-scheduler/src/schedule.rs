@@ -4,7 +4,7 @@ use hexeract_outbox::Event;
 use uuid::Uuid;
 
 use crate::error::SchedulerError;
-use crate::occurrence::OccurrenceId;
+use crate::occurrence::{OccurrenceId, floor_to_millis};
 use crate::target::Target;
 use crate::trigger::Trigger;
 
@@ -46,7 +46,8 @@ impl ScheduledMessage {
     /// Build a message that fires once at `at`.
     ///
     /// The schedule identifier is minted as a `UUIDv7` and
-    /// [`Self::scheduled_for`] is set to `at`.
+    /// [`Self::scheduled_for`] is set to `at`, rounded down to the
+    /// millisecond, the precision every storage backend preserves.
     ///
     /// # Errors
     ///
@@ -57,11 +58,13 @@ impl ScheduledMessage {
         at: SystemTime,
         event: &E,
     ) -> Result<Self, SchedulerError> {
+        let at = floor_to_millis(at);
         Self::from_parts(target, Trigger::delay(at), at, event)
     }
 
     /// Build a message that fires repeatedly on `expression`, with its first
-    /// occurrence at `first_occurrence`.
+    /// occurrence at `first_occurrence`, rounded down to the millisecond, the
+    /// precision every storage backend preserves.
     ///
     /// The schedule identifier is minted as a `UUIDv7`. Subsequent
     /// occurrences are computed by the cron engine when the message is
@@ -79,7 +82,12 @@ impl ScheduledMessage {
         first_occurrence: SystemTime,
         event: &E,
     ) -> Result<Self, SchedulerError> {
-        Self::from_parts(target, Trigger::cron(expression)?, first_occurrence, event)
+        Self::from_parts(
+            target,
+            Trigger::cron(expression)?,
+            floor_to_millis(first_occurrence),
+            event,
+        )
     }
 
     /// Reconstruct a persisted message from its stored fields.
@@ -223,6 +231,22 @@ mod tests {
             message.occurrence_id(),
             OccurrenceId::derive(message.schedule_id, message.scheduled_for),
         );
+    }
+
+    #[test]
+    fn construction_floors_the_instant_to_the_millisecond() {
+        let stored = UNIX_EPOCH + Duration::from_millis(1_000_123);
+        let requested = stored + Duration::from_nanos(456_789);
+
+        let delay = ScheduledMessage::delay(Target::mediator(), requested, &sample_event())
+            .expect("serializes the payload");
+        assert_eq!(delay.scheduled_for, stored);
+        assert_eq!(delay.trigger, Trigger::Delay(stored));
+
+        let cron =
+            ScheduledMessage::cron(Target::outbox(), "0 0 * * *", requested, &sample_event())
+                .expect("valid cron and payload");
+        assert_eq!(cron.scheduled_for, stored);
     }
 
     #[test]
