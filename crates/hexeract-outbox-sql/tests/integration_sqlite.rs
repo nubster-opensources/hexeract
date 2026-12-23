@@ -248,6 +248,8 @@ backend_scenarios!(
     undecodable_rows_consume_an_attempt_and_stop_blocking_the_queue,
     exhausted_undecodable_row_is_dead_lettered_by_the_sweep,
     refused_dead_letter_copy_defers_the_row_and_the_sweep_continues,
+    released_envelope_is_claimable_at_once_with_its_attempt_given_back,
+    release_leaves_envelopes_it_does_not_hold_untouched,
 );
 
 // The scenarios below have no equivalent on Postgres or MySQL: both store

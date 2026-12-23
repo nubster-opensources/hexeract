@@ -231,6 +231,19 @@ impl ScheduleStore for InMemoryScheduleStore {
         Ok(swept)
     }
 
+    async fn release(&self, claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+        let mut schedules = self.lock()?;
+        let mut released = 0u64;
+        for (schedule_id, lease) in claims {
+            if let Some(stored) = fenced_pending_mut(&mut schedules, *schedule_id, *lease) {
+                stored.attempts = stored.attempts.saturating_sub(1);
+                stored.leased_until = None;
+                released += 1;
+            }
+        }
+        Ok(released)
+    }
+
     async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
         let mut schedules = self.lock()?;
         let stored = schedules

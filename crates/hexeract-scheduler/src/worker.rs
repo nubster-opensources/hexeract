@@ -5,6 +5,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::error::SchedulerError;
 use crate::lease::LeasedOccurrence;
@@ -12,6 +13,9 @@ use crate::schedule::ScheduledMessage;
 use crate::sink::ScheduleSink;
 use crate::store::ScheduleStore;
 use crate::trigger::Trigger;
+
+/// Upper bound on giving back the undispatched occurrences of a cancelled batch.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tuning parameters for a [`SchedulerWorker`].
 ///
@@ -113,10 +117,10 @@ where
     /// two occurrences of a claimed batch. The occurrence in flight is settled
     /// first, so a shutdown waits for at most one dispatch, itself bounded by
     /// [`SchedulerWorkerConfig::dispatch_timeout`]. The occurrences of the
-    /// batch not yet dispatched stay leased and become claimable again once
-    /// the lease expires. The claim has already counted an attempt for each of
-    /// them, so one that was claimed for its last attempt is dead-lettered by
-    /// a later sweep instead of being dispatched.
+    /// batch not yet dispatched are then given back with
+    /// [`ScheduleStore::release`], within 5 seconds. If the release fails, times
+    /// out or is not supported by the store, they stay leased until the lease
+    /// expires and keep the attempt counted by the claim.
     ///
     /// # Errors
     ///
@@ -165,17 +169,18 @@ where
         if count > 0 {
             tracing::debug!(claimed = count, "scheduler claimed due occurrences");
         }
-        for (dispatched, occurrence) in claimed.into_iter().enumerate() {
+        let mut undispatched = claimed.into_iter();
+        while !undispatched.as_slice().is_empty() {
             // Stop at the first occurrence not yet dispatched: running the
             // rest would hold the shutdown for up to `batch_size x
             // dispatch_timeout` (#332).
             if cancel.is_cancelled() {
-                tracing::info!(
-                    undispatched = count - dispatched,
-                    "scheduler worker cancelled mid-batch; leaving the remaining occurrences to their lease"
-                );
+                self.release_undispatched(undispatched.as_slice()).await;
                 break;
             }
+            let Some(occurrence) = undispatched.next() else {
+                break;
+            };
             let schedule_id = occurrence.message.schedule_id;
             if let Err(error) = self.settle(occurrence).await {
                 tracing::error!(
@@ -186,6 +191,36 @@ where
             }
         }
         Ok(count)
+    }
+
+    /// Give the undispatched tail of a cancelled batch back to the store.
+    ///
+    /// Best effort and never retried: a failure is logged and the lease expiry
+    /// stays the fallback, so a slow database cannot hold the shutdown for
+    /// longer than [`RELEASE_TIMEOUT`].
+    async fn release_undispatched(&self, occurrences: &[LeasedOccurrence]) {
+        let undispatched = occurrences.len();
+        let claims: Vec<(Uuid, SystemTime)> = occurrences
+            .iter()
+            .map(|occurrence| (occurrence.message.schedule_id, occurrence.leased_until))
+            .collect();
+        match tokio::time::timeout(RELEASE_TIMEOUT, self.store.release(&claims)).await {
+            Ok(Ok(released)) => tracing::info!(
+                undispatched,
+                released,
+                "scheduler worker cancelled mid-batch; undispatched occurrences not released wait for their lease"
+            ),
+            Ok(Err(error)) => tracing::warn!(
+                undispatched,
+                error = %error,
+                "failed to release undispatched occurrences; they wait for their lease"
+            ),
+            Err(_elapsed) => tracing::warn!(
+                undispatched,
+                timeout = ?RELEASE_TIMEOUT,
+                "timed out releasing undispatched occurrences; they wait for their lease"
+            ),
+        }
     }
 
     /// Dispatch one occurrence and apply the success or failure outcome.
@@ -373,14 +408,16 @@ impl std::error::Error for DispatchTimedOut {}
 mod tests {
     use super::{SchedulerWorker, SchedulerWorkerConfig};
     use crate::error::SchedulerError;
+    use crate::lease::LeasedOccurrence;
     use crate::memory::InMemoryScheduleStore;
     use crate::schedule::ScheduledMessage;
     use crate::sink::ScheduleSink;
-    use crate::snapshot::ScheduleStatus;
+    use crate::snapshot::{ScheduleSnapshot, ScheduleStatus};
     use crate::store::ScheduleStore;
     use crate::target::Target;
     use hexeract_outbox::Event;
     use serde::{Deserialize, Serialize};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio_util::sync::CancellationToken;
@@ -601,11 +638,155 @@ mod tests {
                 "an undispatched occurrence must not be recorded as failed"
             );
             let expected = if dispatched.contains(&schedule_id) {
-                ScheduleStatus::Delivered
+                (ScheduleStatus::Delivered, 1)
             } else {
-                ScheduleStatus::Pending
+                (ScheduleStatus::Pending, 0)
             };
-            assert_eq!(snapshot.status, expected);
+            assert_eq!(
+                (snapshot.status, snapshot.attempts),
+                expected,
+                "an undispatched occurrence must get its attempt back"
+            );
+        }
+        let reclaimed = worker
+            .store
+            .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim succeeds");
+        assert_eq!(
+            reclaimed.len(),
+            2,
+            "the undispatched occurrences must be claimable at once"
+        );
+    }
+
+    /// In-memory store whose `release` never succeeds: it fails, or hangs when
+    /// `hangs` is set.
+    struct BrokenReleaseStore {
+        inner: InMemoryScheduleStore,
+        hangs: bool,
+        releases: AtomicUsize,
+    }
+
+    impl ScheduleStore for BrokenReleaseStore {
+        async fn insert(
+            &self,
+            message: &ScheduledMessage,
+            max_attempts: u32,
+        ) -> Result<(), SchedulerError> {
+            self.inner.insert(message, max_attempts).await
+        }
+
+        async fn claim_due(
+            &self,
+            now: SystemTime,
+            batch_size: usize,
+            lease: Duration,
+        ) -> Result<Vec<LeasedOccurrence>, SchedulerError> {
+            self.inner.claim_due(now, batch_size, lease).await
+        }
+
+        async fn mark_delivered(
+            &self,
+            schedule_id: Uuid,
+            lease: SystemTime,
+        ) -> Result<bool, SchedulerError> {
+            self.inner.mark_delivered(schedule_id, lease).await
+        }
+
+        async fn reschedule(
+            &self,
+            schedule_id: Uuid,
+            next: SystemTime,
+            lease: SystemTime,
+        ) -> Result<bool, SchedulerError> {
+            self.inner.reschedule(schedule_id, next, lease).await
+        }
+
+        async fn mark_failed(
+            &self,
+            schedule_id: Uuid,
+            retry_in: Duration,
+            error: &str,
+            lease: SystemTime,
+        ) -> Result<bool, SchedulerError> {
+            self.inner
+                .mark_failed(schedule_id, retry_in, error, lease)
+                .await
+        }
+
+        async fn mark_dead_lettered(
+            &self,
+            schedule_id: Uuid,
+            error: &str,
+            lease: SystemTime,
+        ) -> Result<bool, SchedulerError> {
+            self.inner
+                .mark_dead_lettered(schedule_id, error, lease)
+                .await
+        }
+
+        async fn dead_letter_exhausted(&self) -> Result<u64, SchedulerError> {
+            self.inner.dead_letter_exhausted().await
+        }
+
+        async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
+            self.inner.cancel(schedule_id).await
+        }
+
+        async fn set_paused(&self, schedule_id: Uuid, paused: bool) -> Result<(), SchedulerError> {
+            self.inner.set_paused(schedule_id, paused).await
+        }
+
+        async fn inspect(
+            &self,
+            schedule_id: Uuid,
+        ) -> Result<Option<ScheduleSnapshot>, SchedulerError> {
+            self.inner.inspect(schedule_id).await
+        }
+
+        async fn resume(
+            &self,
+            schedule_id: Uuid,
+            next: Option<SystemTime>,
+        ) -> Result<(), SchedulerError> {
+            self.inner.resume(schedule_id, next).await
+        }
+
+        async fn release(&self, _claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+            self.releases.fetch_add(1, Ordering::SeqCst);
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Err(SchedulerError::internal("release failed"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_or_hanging_release_neither_holds_the_shutdown_nor_is_retried() {
+        for hangs in [false, true] {
+            let inner = InMemoryScheduleStore::new();
+            for _ in 0..3 {
+                insert_delay(&inner, 3).await;
+            }
+            let store = BrokenReleaseStore {
+                inner,
+                hangs,
+                releases: AtomicUsize::new(0),
+            };
+            let cancel = CancellationToken::new();
+            let sink = CancellingSink {
+                shutdown: cancel.clone(),
+                dispatched: Arc::new(Mutex::new(Vec::new())),
+            };
+            let worker = SchedulerWorker::new(store, sink, test_config());
+            let started = tokio::time::Instant::now();
+
+            let claimed = worker.poll_cycle(&cancel).await.expect("cycle succeeds");
+
+            assert_eq!(claimed, 3);
+            assert_eq!(worker.store.releases.load(Ordering::SeqCst), 1);
+            assert!(started.elapsed() < super::RELEASE_TIMEOUT + Duration::from_secs(1));
         }
     }
 

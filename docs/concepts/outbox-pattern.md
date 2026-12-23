@@ -73,7 +73,7 @@ The [`hexeract-outbox`](../reference/hexeract-outbox.md) crate ships the backend
 
 - [`Event`](message-envelope.md) marker trait and `OutboxEnvelope` row representation.
 - [`OutboxPublisher`](../reference/hexeract-outbox.md) trait with `publish_in_tx(&mut tx, &event)`. Each backend implements its own `Tx<'tx>`.
-- [`OutboxStore`](../reference/hexeract-outbox.md) trait that the worker drives (`acquire`, `begin`, `poll`, `mark_delivered`, `mark_failed`, `commit`, `claim`, `mark_dead_lettered`).
+- [`OutboxStore`](../reference/hexeract-outbox.md) trait that the worker drives (`acquire`, `begin`, `poll`, `mark_delivered`, `mark_failed`, `commit`, `claim`, `release`, `mark_dead_lettered`).
 - [`OutboxWorker`](worker.md) generic over a store, with a `CancellationToken`-aware poll loop.
 
 The [`hexeract-outbox-sql`](../reference/hexeract-outbox-sql.md) crate provides SQL backends for PostgreSQL, MySQL and SQLite. For each backend it exposes a canonical schema strategy: `Dialect::schema_ddl(table)` returns the DDL string to feed into your migration tooling, and `ensure_schema(&pool, table)` is an idempotent dev/test helper. The fluent builder (`PgOutboxWorkerBuilder`, `MySqlOutboxWorkerBuilder`, `SqliteOutboxWorkerBuilder`) wires store, handlers and worker together. The legacy [`hexeract-outbox-sql`](../reference/hexeract-outbox-sql.md) crate supersedes `hexeract-outbox-postgres`, which was deprecated since 0.4.0 and removed in 0.5.0.

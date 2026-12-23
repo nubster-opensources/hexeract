@@ -1284,3 +1284,88 @@ pub(crate) async fn refused_dead_letter_copy_defers_the_row_and_the_sweep_contin
         "the refused row must not be swept again on every cycle"
     );
 }
+
+/// Release `claims` in a transaction of its own.
+async fn release_once<S>(store: &S, claims: &[(Uuid, u32)]) -> Result<u64, OutboxError>
+where
+    S: OutboxStore,
+    for<'tx> S::Tx<'tx>: Send,
+{
+    let mut client = store.acquire().await?;
+    let mut tx = store.begin(&mut client).await?;
+    let released = store.release(&mut tx, claims).await?;
+    store.commit(tx).await?;
+    Ok(released)
+}
+
+/// #729: a released envelope is claimable at once with its attempt given back,
+/// even when it had been claimed for its last attempt.
+pub(crate) async fn released_envelope_is_claimable_at_once_with_its_attempt_given_back<B: Backend>(
+    backend: &B,
+) where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let publisher = backend.publisher();
+    let store = backend.store_with_dead_letter();
+    let mut claims = Vec::new();
+    for email in ["first@example.com", "second@example.com"] {
+        let event_id = publisher
+            .publish(&sample(email))
+            .await
+            .expect("publish must succeed");
+        claims.push((event_id, 0));
+    }
+    let claimed = claim_once(&store, &claims).await.expect("claim");
+    assert_eq!(claimed.len(), 2);
+    assert!(poll_once(&store, 10, 1).await.expect("poll").is_empty());
+
+    let held: Vec<(Uuid, u32)> = claimed.iter().map(|event_id| (*event_id, 1)).collect();
+    let released = release_once(&store, &held).await.expect("release");
+
+    assert_eq!(released, 2);
+    assert!(
+        poll_exhausted_once(&store, 1)
+            .await
+            .expect("sweep")
+            .is_empty(),
+        "a released envelope must not be swept as exhausted"
+    );
+    let polled = poll_once(&store, 10, 1).await.expect("poll");
+    assert_eq!(polled.len(), 2, "both envelopes must be claimable at once");
+    assert!(polled.iter().all(|envelope| envelope.attempts == 0));
+}
+
+/// #729: a release is fenced like a settlement, so it touches neither a newer
+/// owner's claim, nor a delivered envelope, nor one that was never claimed.
+pub(crate) async fn release_leaves_envelopes_it_does_not_hold_untouched<B: Backend>(backend: &B)
+where
+    for<'tx> <B::Store as OutboxStore>::Tx<'tx>: Send,
+{
+    let publisher = backend.publisher();
+    let store = backend.store();
+    let taken_over =
+        event_taken_over_by_a_second_claimant(&store, &publisher, "taken@example.com").await;
+    let delivered = publisher
+        .publish(&sample("delivered@example.com"))
+        .await
+        .expect("publish must succeed");
+    claim_once(&store, &[(delivered, 0)]).await.expect("claim");
+    assert!(deliver_once(&store, delivered, 1).await.expect("deliver"));
+    let unclaimed = publisher
+        .publish(&sample("unclaimed@example.com"))
+        .await
+        .expect("publish must succeed");
+
+    let released = release_once(&store, &[(taken_over, 1), (delivered, 1), (unclaimed, 0)])
+        .await
+        .expect("release");
+
+    assert_eq!(released, 0);
+    assert_eq!(backend.attempts(taken_over).await, 2);
+    assert!(
+        backend.is_retry_deferred(taken_over).await,
+        "the newer owner must keep its lease"
+    );
+    assert_eq!(backend.attempts(delivered).await, 1);
+    assert_eq!(backend.attempts(unclaimed).await, 0);
+}

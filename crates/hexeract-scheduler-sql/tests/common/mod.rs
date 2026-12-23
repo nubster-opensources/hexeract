@@ -731,3 +731,91 @@ pub(crate) async fn dead_letter_exhausted_sweeps_crash_exhausted_schedules<S: Sc
         .expect("sweep again is idempotent");
     assert_eq!(swept_again, 0, "sweeping must be idempotent");
 }
+
+/// #729: a released occurrence is claimable at once with its attempt given
+/// back, even when it had been claimed for its last attempt.
+pub(crate) async fn release_makes_claimed_occurrences_claimable_at_once<S: ScheduleStore>(
+    store: &S,
+) {
+    for _ in 0..2 {
+        store
+            .insert(&delay_message(past(60)), 1)
+            .await
+            .expect("insert");
+    }
+    let claimed = store
+        .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+        .await
+        .expect("claim");
+    assert_eq!(claimed.len(), 2);
+    let claims: Vec<(Uuid, SystemTime)> = claimed
+        .iter()
+        .map(|occurrence| (occurrence.message.schedule_id, occurrence.leased_until))
+        .collect();
+
+    assert_eq!(store.release(&claims).await.expect("release"), 2);
+
+    assert_eq!(
+        store.dead_letter_exhausted().await.expect("sweep"),
+        0,
+        "a released occurrence must not be swept as exhausted"
+    );
+    let reclaimed = store
+        .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+        .await
+        .expect("reclaim");
+    assert_eq!(reclaimed.len(), 2);
+    assert!(reclaimed.iter().all(|occurrence| occurrence.attempts == 1));
+}
+
+/// #729: a release is fenced like an acknowledgement, so it touches neither a
+/// newer owner's claim nor a delivered schedule.
+pub(crate) async fn release_with_a_stale_lease_changes_nothing<S: ScheduleStore>(store: &S) {
+    let delivered = insert_due_batch(store, 1).await[0];
+    let settled = store
+        .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+        .await
+        .expect("claim");
+    let settled_lease = settled[0].leased_until;
+    assert!(
+        store
+            .mark_delivered(delivered, settled_lease)
+            .await
+            .expect("deliver")
+    );
+
+    let contested = insert_due_batch(store, 1).await[0];
+    let short_lease = Duration::from_millis(500);
+    let stale = store
+        .claim_due(SystemTime::now(), 10, short_lease)
+        .await
+        .expect("first claim");
+    assert_eq!(stale.len(), 1);
+    tokio::time::sleep(short_lease + Duration::from_millis(500)).await;
+    let current = store
+        .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+        .await
+        .expect("reclaim");
+    assert_eq!(current.len(), 1);
+
+    let released = store
+        .release(&[
+            (delivered, settled_lease),
+            (contested, stale[0].leased_until),
+        ])
+        .await
+        .expect("release");
+
+    assert_eq!(released, 0);
+    let snapshot = store.inspect(delivered).await.unwrap().unwrap();
+    assert_eq!(snapshot.status, ScheduleStatus::Delivered);
+    let snapshot = store.inspect(contested).await.unwrap().unwrap();
+    assert_eq!(snapshot.attempts, 2);
+    assert!(
+        store
+            .mark_delivered(contested, current[0].leased_until)
+            .await
+            .expect("deliver"),
+        "the newer owner must keep its lease"
+    );
+}

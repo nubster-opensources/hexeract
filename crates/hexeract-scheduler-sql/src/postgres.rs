@@ -328,6 +328,25 @@ impl ScheduleStore for PgScheduleStore {
         Ok(result.rows_affected())
     }
 
+    async fn release(&self, claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        let sql = statements::release_sql(DIALECT, &self.table_name, claims.len());
+        let schedule_ids: Vec<Uuid> = claims.iter().map(|(id, _)| *id).collect();
+        let leases: Vec<OffsetDateTime> = claims
+            .iter()
+            .map(|(_, lease)| timestamp::to_offset_date_time(*lease))
+            .collect();
+        let result = sqlx::query(AssertSqlSafe(sql))
+            .bind(&schedule_ids)
+            .bind(&leases)
+            .execute(&self.pool)
+            .await
+            .map_err(database_error)?;
+        Ok(result.rows_affected())
+    }
+
     async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.cancel_sql.clone()))
             .bind(schedule_id)
