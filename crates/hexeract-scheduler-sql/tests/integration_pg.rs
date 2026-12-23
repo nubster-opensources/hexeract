@@ -82,6 +82,7 @@ backend_scenarios!(
     replay_rejects_non_dead_lettered,
     replay_keeps_the_occurrence_id,
     occurrence_id_survives_storage,
+    claim_returns_the_oldest_occurrences_first,
     ack_round_trips_the_claimed_lease,
     ack_with_a_stale_lease_is_rejected_after_reclaim,
     dead_letter_exhausted_sweeps_crash_exhausted_schedules,

@@ -286,6 +286,7 @@ impl ScheduleStore for MySqlScheduleStore {
         for row in &rows {
             claimed.push(decode_leased(row)?);
         }
+        mapping::sort_oldest_first(&mut claimed);
         Ok(claimed)
     }
 

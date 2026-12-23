@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 use uuid::Uuid;
 
+use hexeract_scheduler::LeasedOccurrence;
 use hexeract_scheduler::ScheduleStatus;
 use hexeract_scheduler::ScheduledMessage;
 use hexeract_scheduler::SchedulerError;
@@ -200,6 +201,14 @@ pub(crate) fn attempts_from_i64(value: i64) -> u32 {
 /// saturating at [`i32::MAX`].
 pub(crate) fn max_attempts_to_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+/// Sort a claimed batch by ascending `scheduled_for`.
+///
+/// The claims only order the subquery that picks the rows: `RETURNING` and the
+/// MySQL read-back give them in no particular order.
+pub(crate) fn sort_oldest_first(claimed: &mut [LeasedOccurrence]) {
+    claimed.sort_by_key(|occurrence| occurrence.message.scheduled_for);
 }
 
 #[cfg(test)]

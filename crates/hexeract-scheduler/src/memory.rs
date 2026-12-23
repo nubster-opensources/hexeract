@@ -124,25 +124,30 @@ impl ScheduleStore for InMemoryScheduleStore {
             .checked_add(lease)
             .ok_or_else(|| SchedulerError::internal("lease deadline overflow"))?;
         let mut schedules = self.lock()?;
-        let mut claimed = Vec::new();
-        for stored in schedules.values_mut() {
-            if claimed.len() >= batch_size {
-                break;
-            }
-            let is_due = stored.message.scheduled_for <= now;
-            let lease_free = stored.leased_until.is_none_or(|until| until <= now);
-            let has_budget = stored.attempts < stored.max_attempts;
-            if stored.status == ScheduleStatus::Pending && is_due && lease_free && has_budget {
+        let mut due: Vec<&mut StoredSchedule> = schedules
+            .values_mut()
+            .filter(|stored| {
+                stored.status == ScheduleStatus::Pending
+                    && stored.message.scheduled_for <= now
+                    && stored.leased_until.is_none_or(|until| until <= now)
+                    && stored.attempts < stored.max_attempts
+            })
+            .collect();
+        due.sort_unstable_by_key(|stored| stored.message.scheduled_for);
+        let claimed = due
+            .into_iter()
+            .take(batch_size)
+            .map(|stored| {
                 stored.attempts += 1;
                 stored.leased_until = Some(leased_until);
-                claimed.push(LeasedOccurrence::new(
+                LeasedOccurrence::new(
                     stored.message.clone(),
                     stored.attempts,
                     stored.max_attempts,
                     leased_until,
-                ));
-            }
-        }
+                )
+            })
+            .collect();
         Ok(claimed)
     }
 
@@ -462,6 +467,26 @@ mod tests {
         }
         let claimed = store.claim_due(base(), 2, LEASE).await.unwrap();
         assert_eq!(claimed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn claim_due_takes_the_oldest_occurrences_first() {
+        let store = InMemoryScheduleStore::default();
+        let mut ids = Vec::new();
+        for age in [3, 9, 1, 7, 5, 8, 2, 6, 4] {
+            let at = base() - Duration::from_secs(age);
+            ids.push((age, insert_delay(&store, at, 5).await));
+        }
+        ids.sort_unstable_by_key(|(age, _)| std::cmp::Reverse(*age));
+        let oldest_first: Vec<Uuid> = ids.into_iter().map(|(_, id)| id).collect();
+
+        let mut claimed = Vec::new();
+        for _ in 0..3 {
+            let batch = store.claim_due(base(), 3, LEASE).await.unwrap();
+            claimed.extend(batch.iter().map(|o| o.message.schedule_id));
+        }
+
+        assert_eq!(claimed, oldest_first);
     }
 
     #[tokio::test]

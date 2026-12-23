@@ -663,6 +663,30 @@ pub(crate) async fn insert_due_batch<S: ScheduleStore>(store: &S, count: usize) 
     ids
 }
 
+/// #698: a batch is returned oldest occurrence first, and a limited batch takes
+/// the oldest ones, whatever the insertion order.
+pub(crate) async fn claim_returns_the_oldest_occurrences_first<S: ScheduleStore>(store: &S) {
+    let mut ids = Vec::new();
+    for age in [30, 90, 10, 70, 50, 80, 20, 60, 40] {
+        let message = delay_message(past(age));
+        ids.push((age, message.schedule_id));
+        store.insert(&message, MAX_ATTEMPTS).await.expect("insert");
+    }
+    ids.sort_unstable_by_key(|(age, _)| std::cmp::Reverse(*age));
+    let oldest_first: Vec<Uuid> = ids.into_iter().map(|(_, id)| id).collect();
+
+    let mut claimed = Vec::new();
+    for batch_size in [6, 3] {
+        let batch = store
+            .claim_due(SystemTime::now(), batch_size, Duration::from_secs(30))
+            .await
+            .expect("claim");
+        claimed.extend(batch.iter().map(|o| o.message.schedule_id));
+    }
+
+    assert_eq!(claimed, oldest_first);
+}
+
 /// Round-trip fencing (#352): the lease token `claim_due` returns applies the
 /// acknowledgement it is bound to. This exercises the real backend's
 /// timestamp round-trip end to end (PostgreSQL `TIMESTAMPTZ` microsecond

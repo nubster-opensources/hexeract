@@ -95,6 +95,9 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// leased or exhausted are excluded. See the trait-level documentation
     /// for the crash-safety contract.
     ///
+    /// The oldest due occurrences are claimed first, and the batch is returned
+    /// in ascending `scheduled_for` order.
+    ///
     /// # Errors
     ///
     /// Returns [`SchedulerError::Database`] if the backend fails to claim,
