@@ -431,17 +431,20 @@ pub(crate) fn list_dead_letter_sql(dialect: Dialect, table: &str) -> String {
     )
 }
 
-/// Replay a dead-lettered schedule (parameter 1): realign it to the database
-/// clock, reset the attempt counter, clear the last error and unpause it,
-/// only if it is currently dead-lettered.
+/// Replay a dead-lettered schedule (parameter 1): reset the attempt counter,
+/// release the lease, clear the last error and unpause it, only if it is
+/// currently dead-lettered.
+///
+/// `scheduled_for` is left alone because the occurrence id derives from it: a
+/// new instant would hide the replay from consumer deduplication. The row is
+/// already past due, so it is claimable at once.
 pub(crate) fn replay_sql(dialect: Dialect, table: &str) -> String {
     let qtable = dialect.quote_identifier(table);
-    let now = dialect.now_expr();
     let not_paused = false_literal(dialect);
     let id = dialect.placeholder(1);
     format!(
         "UPDATE {qtable} \
-         SET scheduled_for = {now}, attempts = 0, leased_until = NULL, last_error = NULL, \
+         SET attempts = 0, leased_until = NULL, last_error = NULL, \
              paused = {not_paused}, dead_lettered_at = NULL \
          WHERE schedule_id = {id} AND dead_lettered_at IS NOT NULL"
     )
@@ -819,5 +822,9 @@ mod admin_tests {
         assert!(sql.contains("last_error = NULL"));
         assert!(sql.contains("WHERE schedule_id = $1"));
         assert!(sql.contains("dead_lettered_at IS NOT NULL"));
+        assert!(
+            !sql.contains("scheduled_for"),
+            "must keep the occurrence identity: {sql}"
+        );
     }
 }

@@ -204,7 +204,7 @@ impl MediatorSinkBuilder {
 | --- | --- | --- |
 | `BusSink` | `bus` | Publishes on the message bus under the target's routing key, stamping the occurrence id as message id. |
 | `OutboxSink` | `outbox` | Enqueues idempotently into the transactional outbox, keyed on the occurrence id, so a redelivery is a no-op rather than a second row. |
-| `MediatorSink` | `mediator` | Republishes in-process through the mediator; `MediatorSinkBuilder::register` binds a notification type to its `Event::EVENT_TYPE` before `build()` finishes the sink. |
+| `MediatorSink` | `mediator` | Republishes in-process through the mediator; `MediatorSinkBuilder::register` binds a notification type to its `Event::EVENT_TYPE` before `build()` finishes the sink. Handlers receive the occurrence id as `HandlerContext::correlation_id`. Fails when the mediator has no handler for the notification. |
 
 Through the `hexeract` umbrella crate these map to `scheduler-bus`, `scheduler-outbox` and `scheduler-mediator`.
 

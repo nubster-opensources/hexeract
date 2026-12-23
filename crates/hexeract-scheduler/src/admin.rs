@@ -20,8 +20,13 @@ pub trait ScheduleAdmin: ScheduleStore {
     -> Result<Vec<ScheduleSnapshot>, SchedulerError>;
 
     /// Return a dead-lettered schedule to pending: attempts reset to zero,
-    /// `scheduled_for` set to now, `last_error` cleared. Refuses any schedule
-    /// that is not currently dead-lettered.
+    /// `last_error` cleared, lease released. Refuses any schedule that is not
+    /// currently dead-lettered.
+    ///
+    /// Implementations must leave `scheduled_for` unchanged, so the replayed
+    /// occurrence keeps its [`OccurrenceId`](crate::OccurrenceId) and a
+    /// consumer that had in fact processed it can discard the duplicate. The
+    /// occurrence is already past due, hence claimable at once.
     async fn replay(&self, schedule_id: Uuid) -> Result<(), SchedulerError>;
 }
 
@@ -74,7 +79,6 @@ impl ScheduleAdmin for InMemoryScheduleStore {
         stored.last_error = None;
         stored.leased_until = None;
         stored.dead_lettered_at = None;
-        stored.message.scheduled_for = std::time::SystemTime::now();
         Ok(())
     }
 }
@@ -233,6 +237,23 @@ mod tests {
             "replay must reset the attempt counter"
         );
         assert_eq!(snapshot.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_the_occurrence_id_and_is_claimable_at_once() {
+        let store = InMemoryScheduleStore::default();
+        let dead = insert_delay(&store, base(), 5).await;
+        let claimed = store.claim_due(base(), 10, LEASE).await.expect("claim");
+        store
+            .mark_dead_lettered(dead, "boom", claimed[0].leased_until)
+            .await
+            .expect("dead");
+        store.replay(dead).await.expect("replay");
+
+        let replayed = store.claim_due(base(), 10, LEASE).await.expect("reclaim");
+        assert_eq!(replayed.len(), 1, "a replayed schedule is due at once");
+        assert_eq!(replayed[0].attempts, 1);
+        assert_eq!(replayed[0].occurrence_id(), claimed[0].occurrence_id());
     }
 
     #[tokio::test]

@@ -16,9 +16,19 @@ A graceful shutdown is different: a worker cancelled in the middle of a batch gi
 
 ## Idempotence with OccurrenceId
 
-`OccurrenceId::derive(schedule_id, scheduled_for)` computes a stable identifier for one firing of a schedule: a `UUIDv5` built from the schedule's `Uuid` and the signed offset of `scheduled_for` from the Unix epoch. The same schedule firing at the same instant always derives the same `OccurrenceId`, across processes and across a redelivery caused by a lease expiry. `LeasedOccurrence::occurrence_id()` exposes it for a claimed occurrence.
+`OccurrenceId::derive(schedule_id, scheduled_for)` computes a stable identifier for one firing of a schedule: a `UUIDv5` built from the schedule's `Uuid` and the signed offset of `scheduled_for` from the Unix epoch, rounded down to the millisecond. The rounding absorbs the precision lost in storage (microseconds on PostgreSQL and MySQL, milliseconds on SQLite), so the id computed from a message before `insert` is the one the worker later dispatches. The same schedule firing at the same instant always derives the same `OccurrenceId`, across processes, across a redelivery caused by a lease expiry and across a dead-letter replay. `LeasedOccurrence::occurrence_id()` exposes it for a claimed occurrence.
 
 This is the dedup key consumers are expected to use: since the scheduler guarantees at-least-once and not exactly-once, a sink or handler that must not process the same firing twice should record the `OccurrenceId` it has already handled and discard a repeat. The runnable example `crates/hexeract-examples/examples/06_scheduled_reminder.rs` wires a one-shot and a recurring reminder through `BusSink`, and its handler deduplicates on the occurrence id that `BusSink` stamps as the bus message id, demonstrating the full idempotence pattern end to end.
+
+Each sink hands the id over in its own way:
+
+| Sink | Where the consumer reads the `OccurrenceId` |
+| --- | --- |
+| `BusSink` | The bus message id |
+| `OutboxSink` | The outbox `event_id`, on which the insert is already idempotent |
+| `MediatorSink` | `HandlerContext::correlation_id`, shared by every handler; the context's message id is minted per handler and per delivery |
+
+`MediatorSink` fails the dispatch when the mediator has no handler for the notification, so the occurrence is retried then dead-lettered instead of being marked delivered without having been handled.
 
 ## Retry and backoff
 
@@ -28,7 +38,9 @@ When a dispatch fails and the occurrence still has attempt budget left, `Schedul
 
 `LeasedOccurrence::is_exhausted()` is true once `attempts >= max_attempts`. When a dispatch fails and the occurrence is already exhausted, the worker calls `ScheduleStore::mark_dead_lettered` instead of scheduling a retry: the schedule moves to the `DeadLettered` status with the last error recorded, and it is permanently excluded from future claims until an operator acts on it.
 
-Dead-lettered schedules are inspected and replayed through the CLI, never by hand-editing the table. `hexeract scheduler dead-letter list` lists them, most recently dead-lettered first, and accepts `--conn`, `--table`, `--format text|json` and `--limit` (default 50). `hexeract scheduler dead-letter replay <SCHEDULE_ID>` resets the attempt counter to zero, clears the last error and reschedules the occurrence for now; it accepts `--conn` and `--table` but not `--format`, since replay produces no listing to render. See the [CLI reference](../reference/cli.md) for the full command surface.
+Dead-lettered schedules are inspected and replayed through the CLI, never by hand-editing the table. `hexeract scheduler dead-letter list` lists them, most recently dead-lettered first, and accepts `--conn`, `--table`, `--format text|json` and `--limit` (default 50). `hexeract scheduler dead-letter replay <SCHEDULE_ID>` resets the attempt counter to zero, clears the last error and makes the occurrence claimable at once; it accepts `--conn` and `--table` but not `--format`, since replay produces no listing to render. See the [CLI reference](../reference/cli.md) for the full command surface.
+
+A replay keeps `scheduled_for`, and therefore the `OccurrenceId`: when the original dispatch had in fact succeeded, for example after a timeout, a consumer that deduplicates discards the replay. It also means that `lag_ms` reports the real age of a replayed occurrence.
 
 ## Where to read next
 

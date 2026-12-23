@@ -244,8 +244,7 @@ mod tests {
     #[tokio::test]
     async fn resume_of_paused_delay_unpauses_without_changing_scheduled_for() {
         let (store, control) = make_control();
-        let at = past(60);
-        let msg = delay_message(at);
+        let msg = delay_message(past(60));
         let id = insert(&store, &msg).await;
 
         control.pause(id).await.unwrap();
@@ -254,7 +253,7 @@ mod tests {
         let snap = control.inspect(id).await.unwrap().unwrap();
         assert_eq!(snap.status, ScheduleStatus::Pending);
         assert_eq!(
-            snap.scheduled_for, at,
+            snap.scheduled_for, msg.scheduled_for,
             "delay scheduled_for must be unchanged"
         );
     }

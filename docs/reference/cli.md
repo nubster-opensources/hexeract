@@ -154,7 +154,7 @@ hexeract scheduler dead-letter list --conn "$DATABASE_URL" --limit 50
 
 ### `scheduler dead-letter replay`
 
-Replay a dead-lettered schedule: reset attempts and reschedule now.
+Replay a dead-lettered schedule: reset attempts and make it claimable at once. The occurrence keeps its original due time and its occurrence id, so consumers that already processed it can discard the duplicate.
 
 ```bash
 hexeract scheduler dead-letter replay <SCHEDULE_ID> --conn "$DATABASE_URL"

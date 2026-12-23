@@ -601,6 +601,48 @@ pub(crate) async fn replay_requeues_dead_letter<S: ScheduleAdmin>(store: &S) {
     assert!(store.list_dead_letter(10).await.unwrap().is_empty());
 }
 
+/// The occurrence id a producer computes before the insert is the one the
+/// worker later claims, whatever precision the backend keeps.
+pub(crate) async fn occurrence_id_survives_storage<S: ScheduleStore>(store: &S) {
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_750_000_000, 123_456_789);
+    for message in [delay_message(at), cron_message(at)] {
+        store.insert(&message, MAX_ATTEMPTS).await.expect("insert");
+        let claimed = store
+            .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].message.schedule_id, message.schedule_id);
+        assert_eq!(claimed[0].message.scheduled_for, message.scheduled_for);
+        assert_eq!(claimed[0].occurrence_id(), message.occurrence_id());
+    }
+}
+
+/// Replaying a dead-lettered schedule redelivers the same occurrence, so a
+/// consumer that had in fact processed it can discard the duplicate.
+pub(crate) async fn replay_keeps_the_occurrence_id<S: ScheduleAdmin>(store: &S) {
+    for message in [delay_message(past(60)), cron_message(past(60))] {
+        store.insert(&message, MAX_ATTEMPTS).await.expect("insert");
+        let claimed = store
+            .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim");
+        store
+            .mark_dead_lettered(message.schedule_id, "timed out", claimed[0].leased_until)
+            .await
+            .expect("dead");
+        store.replay(message.schedule_id).await.expect("replay");
+
+        let replayed = store
+            .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim after replay");
+        assert_eq!(replayed.len(), 1, "a replayed schedule is due at once");
+        assert_eq!(replayed[0].attempts, 1);
+        assert_eq!(replayed[0].occurrence_id(), claimed[0].occurrence_id());
+    }
+}
+
 /// Replaying a schedule that is not dead-lettered is rejected.
 pub(crate) async fn replay_rejects_non_dead_lettered<S: ScheduleAdmin>(store: &S) {
     let message = delay_message(future(100));

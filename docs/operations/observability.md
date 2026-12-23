@@ -47,7 +47,7 @@ Request-reply emits two spans, one per end of a call:
 
 No span field carries a payload, a header value or an error's text.
 
-The scheduler also emits two spans: `scheduler.tick` (one per poll cycle, carries the `claimed` field) and `scheduler.dispatch` (one per settled occurrence, carries `schedule_id`, `trigger`, `attempt` and `lag_ms`). The `lag_ms` field measures the duration between the occurrence's `scheduled_for` time and the moment the worker picks it up. Sustained growth of `lag_ms` is the primary signal that the worker is falling behind the dispatch rate.
+The scheduler also emits two spans: `scheduler.tick` (one per poll cycle, carries the `claimed` field) and `scheduler.dispatch` (one per settled occurrence, carries `schedule_id`, `trigger`, `attempt` and `lag_ms`). The `lag_ms` field measures the duration between the occurrence's `scheduled_for` time and the moment the worker picks it up. A replayed dead letter keeps its original `scheduled_for`, so it reports its full age as a one-off spike. Sustained growth of `lag_ms` is the primary signal that the worker is falling behind the dispatch rate.
 
 ## Recommended subscriber
 
