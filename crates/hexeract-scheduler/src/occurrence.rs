@@ -118,7 +118,7 @@ mod tests {
         let id = Uuid::from_u128(1);
         let stored = UNIX_EPOCH + Duration::from_millis(1_000_123);
         let expected = OccurrenceId::derive(id, stored);
-        for lost_nanos in [1, 456_000, 456_789, 999_999] {
+        for lost_nanos in [1_000, 456_000, 456_789, 999_999] {
             let requested = stored + Duration::from_nanos(lost_nanos);
             assert_eq!(OccurrenceId::derive(id, requested), expected);
         }
@@ -132,13 +132,14 @@ mod tests {
     fn derive_floors_instants_before_the_epoch() {
         let id = Uuid::from_u128(1);
         let stored = UNIX_EPOCH - Duration::from_millis(5);
-        let requested = stored + Duration::from_nanos(1);
+        // Whole microseconds: `SystemTime` counts in 100 ns steps on Windows.
+        let requested = stored + Duration::from_micros(1);
         assert_eq!(
             OccurrenceId::derive(id, requested),
             OccurrenceId::derive(id, stored)
         );
         assert_ne!(
-            OccurrenceId::derive(id, stored - Duration::from_nanos(1)),
+            OccurrenceId::derive(id, stored - Duration::from_micros(1)),
             OccurrenceId::derive(id, stored)
         );
     }
