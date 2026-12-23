@@ -374,8 +374,13 @@ where
 
     /// Compute the next retry delay: bounded exponential backoff with optional
     /// full jitter, overflow-safe.
+    ///
+    /// `attempts` is the counter the claim already advanced, so it is 1 on the
+    /// first failure, which waits `retry_base_delay`.
     fn next_retry_delay(&self, attempts: u32) -> Duration {
-        let factor = 1u32.checked_shl(attempts).unwrap_or(u32::MAX);
+        let factor = 1u32
+            .checked_shl(attempts.saturating_sub(1))
+            .unwrap_or(u32::MAX);
         let capped = self
             .config
             .retry_base_delay
@@ -553,6 +558,21 @@ mod tests {
             .await
             .expect("cycle succeeds");
         assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn the_first_retry_waits_the_base_delay_then_doubles_up_to_the_cap() {
+        let config = SchedulerWorkerConfig {
+            retry_base_delay: Duration::from_secs(1),
+            retry_max_delay: Duration::from_secs(5),
+            ..test_config()
+        };
+        let worker = SchedulerWorker::new(InMemoryScheduleStore::new(), FailingSink, config);
+
+        // `attempts` already counts the attempt that has just failed.
+        let delays = [1, 2, 3, 4, u32::MAX].map(|attempts| worker.next_retry_delay(attempts));
+
+        assert_eq!(delays, [1, 2, 4, 5, 5].map(Duration::from_secs));
     }
 
     #[tokio::test]
