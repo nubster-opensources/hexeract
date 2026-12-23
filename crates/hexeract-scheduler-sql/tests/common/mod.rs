@@ -11,6 +11,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use hexeract_outbox::Event;
+use hexeract_scheduler::ClaimToken;
 use hexeract_scheduler::ScheduleAdmin;
 use hexeract_scheduler::ScheduleStatus;
 use hexeract_scheduler::ScheduleStore;
@@ -182,7 +183,7 @@ pub(crate) async fn reschedule_advances_resets_and_reclaims<S: ScheduleStore>(st
     assert_eq!(claimed[0].attempts, 1);
 
     let applied = store
-        .reschedule(schedule_id, past(30), claimed[0].leased_until)
+        .reschedule(schedule_id, past(30), claimed[0].claim_token())
         .await
         .expect("reschedule");
     assert!(applied, "the freshly claimed lease must still be valid");
@@ -237,7 +238,7 @@ pub(crate) async fn cancel_does_not_clobber_a_terminal_status<S: ScheduleStore>(
         .await
         .expect("claim");
     store
-        .mark_delivered(delivered_id, claimed[0].leased_until)
+        .mark_delivered(delivered_id, claimed[0].claim_token())
         .await
         .expect("mark delivered");
 
@@ -260,7 +261,7 @@ pub(crate) async fn cancel_does_not_clobber_a_terminal_status<S: ScheduleStore>(
         .await
         .expect("claim");
     store
-        .mark_dead_lettered(dead_lettered_id, "boom", claimed[0].leased_until)
+        .mark_dead_lettered(dead_lettered_id, "boom", claimed[0].claim_token())
         .await
         .expect("dead letter");
 
@@ -329,7 +330,7 @@ pub(crate) async fn dead_letter_excludes_and_records_error<S: ScheduleStore>(sto
         .await
         .expect("claim");
     store
-        .mark_dead_lettered(schedule_id, "boom", claimed[0].leased_until)
+        .mark_dead_lettered(schedule_id, "boom", claimed[0].claim_token())
         .await
         .expect("dead letter");
     assert!(
@@ -357,7 +358,7 @@ pub(crate) async fn mark_delivered_excludes<S: ScheduleStore>(store: &S) {
         .await
         .expect("claim");
     store
-        .mark_delivered(schedule_id, claimed[0].leased_until)
+        .mark_delivered(schedule_id, claimed[0].claim_token())
         .await
         .expect("deliver");
     assert!(
@@ -398,7 +399,7 @@ pub(crate) async fn mark_failed_defers_reclaim_until_retry_in_elapses<S: Schedul
             schedule_id,
             retry_in,
             "connection refused",
-            first[0].leased_until,
+            first[0].claim_token(),
         )
         .await
         .expect("mark_failed");
@@ -523,7 +524,7 @@ pub(crate) async fn list_dead_letter_reports_errors<S: ScheduleAdmin>(store: &S)
         .await
         .expect("claim");
     store
-        .mark_dead_lettered(message.schedule_id, "boom", claimed[0].leased_until)
+        .mark_dead_lettered(message.schedule_id, "boom", claimed[0].claim_token())
         .await
         .expect("dead");
     let listed = store.list_dead_letter(10).await.expect("list");
@@ -547,7 +548,7 @@ pub(crate) async fn list_dead_letter_orders_most_recently_dead_lettered_first<S:
         .await
         .expect("claim first");
     store
-        .mark_dead_lettered(first.schedule_id, "first", claimed_first[0].leased_until)
+        .mark_dead_lettered(first.schedule_id, "first", claimed_first[0].claim_token())
         .await
         .expect("dead letter first");
 
@@ -566,7 +567,11 @@ pub(crate) async fn list_dead_letter_orders_most_recently_dead_lettered_first<S:
         .await
         .expect("claim second");
     store
-        .mark_dead_lettered(second.schedule_id, "second", claimed_second[0].leased_until)
+        .mark_dead_lettered(
+            second.schedule_id,
+            "second",
+            claimed_second[0].claim_token(),
+        )
         .await
         .expect("dead letter second");
 
@@ -590,7 +595,7 @@ pub(crate) async fn replay_requeues_dead_letter<S: ScheduleAdmin>(store: &S) {
         .await
         .expect("claim");
     store
-        .mark_dead_lettered(message.schedule_id, "boom", claimed[0].leased_until)
+        .mark_dead_lettered(message.schedule_id, "boom", claimed[0].claim_token())
         .await
         .expect("dead");
     store.replay(message.schedule_id).await.expect("replay");
@@ -628,7 +633,7 @@ pub(crate) async fn replay_keeps_the_occurrence_id<S: ScheduleAdmin>(store: &S) 
             .await
             .expect("claim");
         store
-            .mark_dead_lettered(message.schedule_id, "timed out", claimed[0].leased_until)
+            .mark_dead_lettered(message.schedule_id, "timed out", claimed[0].claim_token())
             .await
             .expect("dead");
         store.replay(message.schedule_id).await.expect("replay");
@@ -704,7 +709,7 @@ pub(crate) async fn ack_round_trips_the_claimed_lease<S: ScheduleStore>(store: &
     assert_eq!(claimed.len(), 1);
 
     let applied = store
-        .mark_delivered(schedule_id, claimed[0].leased_until)
+        .mark_delivered(schedule_id, claimed[0].claim_token())
         .await
         .expect("mark_delivered with the freshly claimed token");
     assert!(
@@ -730,7 +735,7 @@ pub(crate) async fn ack_with_a_stale_lease_is_rejected_after_reclaim<S: Schedule
         .await
         .expect("first claim");
     assert_eq!(first.len(), 1);
-    let stale_token = first[0].leased_until;
+    let stale_token = first[0].claim_token();
 
     tokio::time::sleep(short_lease + Duration::from_millis(500)).await;
 
@@ -740,7 +745,8 @@ pub(crate) async fn ack_with_a_stale_lease_is_rejected_after_reclaim<S: Schedule
         .expect("reclaim after expiry");
     assert_eq!(reclaimed.len(), 1);
     assert_ne!(
-        reclaimed[0].leased_until, stale_token,
+        reclaimed[0].claim_token(),
+        stale_token,
         "the reclaim must stamp a fresh, distinct token"
     );
 
@@ -756,6 +762,48 @@ pub(crate) async fn ack_with_a_stale_lease_is_rejected_after_reclaim<S: Schedule
         ScheduleStatus::Pending,
         "the reclaimed occurrence must be untouched by the stale ack"
     );
+}
+
+/// #698: the lease deadline alone does not settle a claim. A token carrying the
+/// right deadline and another attempt number is refused everywhere, and leaves
+/// the current claim valid.
+pub(crate) async fn a_claim_token_is_fenced_on_the_attempt_number<S: ScheduleStore>(store: &S) {
+    let message = cron_message(past(60));
+    let schedule_id = message.schedule_id;
+    store.insert(&message, MAX_ATTEMPTS).await.expect("insert");
+    let claimed = store
+        .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+        .await
+        .expect("claim");
+    let current = claimed[0].claim_token();
+    let other = ClaimToken::new(current.leased_until(), current.attempts() + 1);
+
+    assert!(!store.mark_delivered(schedule_id, other).await.unwrap());
+    assert!(
+        !store
+            .reschedule(schedule_id, future(60), other)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_failed(schedule_id, Duration::ZERO, "stale", other)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_dead_lettered(schedule_id, "stale", other)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.release(&[(schedule_id, other)]).await.unwrap(), 0);
+
+    let snapshot = store.inspect(schedule_id).await.unwrap().unwrap();
+    assert_eq!(snapshot.status, ScheduleStatus::Pending);
+    assert_eq!(snapshot.attempts, 1);
+    assert_eq!(snapshot.last_error, None);
+    assert!(store.mark_delivered(schedule_id, current).await.unwrap());
 }
 
 /// A schedule left `Pending`, exhausted and unleased by a crashed worker is
@@ -814,9 +862,9 @@ pub(crate) async fn release_makes_claimed_occurrences_claimable_at_once<S: Sched
         .await
         .expect("claim");
     assert_eq!(claimed.len(), 2);
-    let claims: Vec<(Uuid, SystemTime)> = claimed
+    let claims: Vec<(Uuid, ClaimToken)> = claimed
         .iter()
-        .map(|occurrence| (occurrence.message.schedule_id, occurrence.leased_until))
+        .map(|occurrence| (occurrence.message.schedule_id, occurrence.claim_token()))
         .collect();
 
     assert_eq!(store.release(&claims).await.expect("release"), 2);
@@ -842,10 +890,10 @@ pub(crate) async fn release_with_a_stale_lease_changes_nothing<S: ScheduleStore>
         .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
         .await
         .expect("claim");
-    let settled_lease = settled[0].leased_until;
+    let settled_claim = settled[0].claim_token();
     assert!(
         store
-            .mark_delivered(delivered, settled_lease)
+            .mark_delivered(delivered, settled_claim)
             .await
             .expect("deliver")
     );
@@ -866,8 +914,8 @@ pub(crate) async fn release_with_a_stale_lease_changes_nothing<S: ScheduleStore>
 
     let released = store
         .release(&[
-            (delivered, settled_lease),
-            (contested, stale[0].leased_until),
+            (delivered, settled_claim),
+            (contested, stale[0].claim_token()),
         ])
         .await
         .expect("release");
@@ -879,7 +927,7 @@ pub(crate) async fn release_with_a_stale_lease_changes_nothing<S: ScheduleStore>
     assert_eq!(snapshot.attempts, 2);
     assert!(
         store
-            .mark_delivered(contested, current[0].leased_until)
+            .mark_delivered(contested, current[0].claim_token())
             .await
             .expect("deliver"),
         "the newer owner must keep its lease"

@@ -10,6 +10,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use hexeract_outbox_sql::Dialect;
+use hexeract_scheduler::ClaimToken;
 use hexeract_scheduler::DEAD_LETTER_EXHAUSTED_MESSAGE;
 use hexeract_scheduler::LeasedOccurrence;
 use hexeract_scheduler::ScheduleAdmin;
@@ -228,7 +229,7 @@ impl ScheduleStore for PgScheduleStore {
             .bind(timestamp::to_offset_date_time(message.scheduled_for))
             .bind(target_kind)
             .bind(routing_key)
-            .bind(mapping::max_attempts_to_i32(max_attempts))
+            .bind(mapping::attempts_to_i32(max_attempts))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -259,11 +260,12 @@ impl ScheduleStore for PgScheduleStore {
     async fn mark_delivered(
         &self,
         schedule_id: Uuid,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.mark_delivered_sql.clone()))
             .bind(schedule_id)
-            .bind(timestamp::to_offset_date_time(lease))
+            .bind(timestamp::to_offset_date_time(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -274,12 +276,13 @@ impl ScheduleStore for PgScheduleStore {
         &self,
         schedule_id: Uuid,
         next: SystemTime,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.reschedule_sql.clone()))
             .bind(timestamp::to_offset_date_time(next))
             .bind(schedule_id)
-            .bind(timestamp::to_offset_date_time(lease))
+            .bind(timestamp::to_offset_date_time(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -291,13 +294,14 @@ impl ScheduleStore for PgScheduleStore {
         schedule_id: Uuid,
         retry_in: Duration,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.mark_failed_sql.clone()))
             .bind(duration_to_pg_secs(retry_in))
             .bind(error)
             .bind(schedule_id)
-            .bind(timestamp::to_offset_date_time(lease))
+            .bind(timestamp::to_offset_date_time(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -308,12 +312,13 @@ impl ScheduleStore for PgScheduleStore {
         &self,
         schedule_id: Uuid,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.mark_dead_lettered_sql.clone()))
             .bind(error)
             .bind(schedule_id)
-            .bind(timestamp::to_offset_date_time(lease))
+            .bind(timestamp::to_offset_date_time(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -329,7 +334,7 @@ impl ScheduleStore for PgScheduleStore {
         Ok(result.rows_affected())
     }
 
-    async fn release(&self, claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+    async fn release(&self, claims: &[(Uuid, ClaimToken)]) -> Result<u64, SchedulerError> {
         if claims.is_empty() {
             return Ok(0);
         }
@@ -337,11 +342,16 @@ impl ScheduleStore for PgScheduleStore {
         let schedule_ids: Vec<Uuid> = claims.iter().map(|(id, _)| *id).collect();
         let leases: Vec<OffsetDateTime> = claims
             .iter()
-            .map(|(_, lease)| timestamp::to_offset_date_time(*lease))
+            .map(|(_, claim)| timestamp::to_offset_date_time(claim.leased_until()))
+            .collect();
+        let attempts: Vec<i32> = claims
+            .iter()
+            .map(|(_, claim)| mapping::attempts_to_i32(claim.attempts()))
             .collect();
         let result = sqlx::query(AssertSqlSafe(sql))
             .bind(&schedule_ids)
             .bind(&leases)
+            .bind(&attempts)
             .execute(&self.pool)
             .await
             .map_err(database_error)?;

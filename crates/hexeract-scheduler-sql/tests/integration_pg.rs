@@ -85,6 +85,7 @@ backend_scenarios!(
     claim_returns_the_oldest_occurrences_first,
     ack_round_trips_the_claimed_lease,
     ack_with_a_stale_lease_is_rejected_after_reclaim,
+    a_claim_token_is_fenced_on_the_attempt_number,
     dead_letter_exhausted_sweeps_crash_exhausted_schedules,
     release_makes_claimed_occurrences_claimable_at_once,
     release_with_a_stale_lease_changes_nothing,

@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 use crate::error::SchedulerError;
+use crate::lease::ClaimToken;
 use crate::lease::LeasedOccurrence;
 use crate::schedule::ScheduledMessage;
 use crate::snapshot::ScheduleSnapshot;
@@ -45,20 +46,23 @@ impl StoredSchedule {
 }
 
 /// Look up a schedule and return a mutable borrow only when it is still
-/// `Pending` and its stored `leased_until` equals `lease` exactly.
+/// `Pending` and still carries the lease deadline and attempt number of `claim`.
 ///
-/// This is the in-memory mirror of the `WHERE ... AND leased_until = ?`
-/// fencing every SQL backend applies to the acknowledgement statements: a
-/// caller holding a stale lease (its occurrence was reclaimed by another
+/// This is the in-memory mirror of the `WHERE ... AND leased_until = ? AND
+/// attempts = ?` fencing every SQL backend applies to the acknowledgement
+/// statements: a caller holding a stale token (its occurrence was reclaimed by another
 /// worker in the meantime) gets `None` rather than a mutable handle onto a
 /// row it no longer owns.
 fn fenced_pending_mut(
     schedules: &mut HashMap<Uuid, StoredSchedule>,
     schedule_id: Uuid,
-    lease: SystemTime,
+    claim: ClaimToken,
 ) -> Option<&mut StoredSchedule> {
     let stored = schedules.get_mut(&schedule_id)?;
-    if stored.status == ScheduleStatus::Pending && stored.leased_until == Some(lease) {
+    if stored.status == ScheduleStatus::Pending
+        && stored.leased_until == Some(claim.leased_until())
+        && stored.attempts == claim.attempts()
+    {
         Some(stored)
     } else {
         None
@@ -154,10 +158,10 @@ impl ScheduleStore for InMemoryScheduleStore {
     async fn mark_delivered(
         &self,
         schedule_id: Uuid,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, lease) else {
+        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         stored.status = ScheduleStatus::Delivered;
@@ -169,10 +173,10 @@ impl ScheduleStore for InMemoryScheduleStore {
         &self,
         schedule_id: Uuid,
         next: SystemTime,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, lease) else {
+        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         stored.message.scheduled_for = next;
@@ -187,10 +191,10 @@ impl ScheduleStore for InMemoryScheduleStore {
         schedule_id: Uuid,
         retry_in: Duration,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, lease) else {
+        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         let retry_at = SystemTime::now()
@@ -205,10 +209,10 @@ impl ScheduleStore for InMemoryScheduleStore {
         &self,
         schedule_id: Uuid,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, lease) else {
+        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         stored.status = ScheduleStatus::DeadLettered;
@@ -236,11 +240,11 @@ impl ScheduleStore for InMemoryScheduleStore {
         Ok(swept)
     }
 
-    async fn release(&self, claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+    async fn release(&self, claims: &[(Uuid, ClaimToken)]) -> Result<u64, SchedulerError> {
         let mut schedules = self.lock()?;
         let mut released = 0u64;
-        for (schedule_id, lease) in claims {
-            if let Some(stored) = fenced_pending_mut(&mut schedules, *schedule_id, *lease) {
+        for (schedule_id, claim) in claims {
+            if let Some(stored) = fenced_pending_mut(&mut schedules, *schedule_id, *claim) {
                 stored.attempts = stored.attempts.saturating_sub(1);
                 stored.leased_until = None;
                 released += 1;
@@ -310,6 +314,7 @@ impl ScheduleStore for InMemoryScheduleStore {
 mod tests {
     use super::InMemoryScheduleStore;
     use crate::error::SchedulerError;
+    use crate::lease::ClaimToken;
     use crate::schedule::ScheduledMessage;
     use crate::snapshot::ScheduleStatus;
     use crate::store::ScheduleStore;
@@ -446,7 +451,7 @@ mod tests {
         let schedule_id = insert_delay(&store, base(), 5).await;
         let first = store.claim_due(base(), 10, LEASE).await.unwrap();
         let applied = store
-            .mark_delivered(schedule_id, first[0].leased_until)
+            .mark_delivered(schedule_id, first[0].claim_token())
             .await
             .unwrap();
         assert!(applied);
@@ -500,7 +505,7 @@ mod tests {
 
         let next = base() + Duration::from_secs(86_400);
         let applied = store
-            .reschedule(schedule_id, next, claimed[0].leased_until)
+            .reschedule(schedule_id, next, claimed[0].claim_token())
             .await
             .unwrap();
         assert!(applied);
@@ -532,7 +537,7 @@ mod tests {
 
         let retry_in = Duration::from_millis(300);
         let applied = store
-            .mark_failed(schedule_id, retry_in, "boom", first[0].leased_until)
+            .mark_failed(schedule_id, retry_in, "boom", first[0].claim_token())
             .await
             .unwrap();
         assert!(applied);
@@ -561,7 +566,7 @@ mod tests {
         let schedule_id = insert_delay(&store, base(), 5).await;
         let claimed = store.claim_due(base(), 10, LEASE).await.unwrap();
         let applied = store
-            .mark_dead_lettered(schedule_id, "boom", claimed[0].leased_until)
+            .mark_dead_lettered(schedule_id, "boom", claimed[0].claim_token())
             .await
             .unwrap();
         assert!(applied);
@@ -585,7 +590,7 @@ mod tests {
         let schedule_id = insert_delay(&store, base(), 5).await;
         let claimed = store.claim_due(base(), 10, LEASE).await.unwrap();
         store
-            .mark_delivered(schedule_id, claimed[0].leased_until)
+            .mark_delivered(schedule_id, claimed[0].claim_token())
             .await
             .unwrap();
 
@@ -605,7 +610,7 @@ mod tests {
         let schedule_id = insert_delay(&store, base(), 5).await;
         let claimed = store.claim_due(base(), 10, LEASE).await.unwrap();
         store
-            .mark_dead_lettered(schedule_id, "boom", claimed[0].leased_until)
+            .mark_dead_lettered(schedule_id, "boom", claimed[0].claim_token())
             .await
             .unwrap();
 
@@ -686,7 +691,7 @@ mod tests {
                 schedule_id,
                 Duration::from_secs(60),
                 "previous failure",
-                claimed[0].leased_until,
+                claimed[0].claim_token(),
             )
             .await
             .unwrap();
@@ -768,7 +773,10 @@ mod tests {
         let store = InMemoryScheduleStore::default();
         let schedule_id = insert_delay(&store, base(), 5).await;
         let claimed = store.claim_due(base(), 10, LEASE).await.unwrap();
-        let stale = claimed[0].leased_until + Duration::from_secs(1);
+        let stale = ClaimToken::new(
+            claimed[0].leased_until + Duration::from_secs(1),
+            claimed[0].attempts,
+        );
 
         let applied = store.mark_delivered(schedule_id, stale).await.unwrap();
 
@@ -785,7 +793,10 @@ mod tests {
         let schedule_id = message.schedule_id;
         store.insert(&message, 5).await.unwrap();
         let claimed = store.claim_due(base(), 10, LEASE).await.unwrap();
-        let stale = claimed[0].leased_until + Duration::from_secs(1);
+        let stale = ClaimToken::new(
+            claimed[0].leased_until + Duration::from_secs(1),
+            claimed[0].attempts,
+        );
 
         let applied = store
             .reschedule(schedule_id, base() + Duration::from_secs(86_400), stale)
@@ -806,7 +817,10 @@ mod tests {
         let store = InMemoryScheduleStore::default();
         let schedule_id = insert_delay(&store, base(), 5).await;
         let claimed = store.claim_due(base(), 10, LEASE).await.unwrap();
-        let stale = claimed[0].leased_until + Duration::from_secs(1);
+        let stale = ClaimToken::new(
+            claimed[0].leased_until + Duration::from_secs(1),
+            claimed[0].attempts,
+        );
 
         let applied = store
             .mark_failed(schedule_id, Duration::from_secs(60), "stale", stale)
@@ -823,7 +837,10 @@ mod tests {
         let store = InMemoryScheduleStore::default();
         let schedule_id = insert_delay(&store, base(), 5).await;
         let claimed = store.claim_due(base(), 10, LEASE).await.unwrap();
-        let stale = claimed[0].leased_until + Duration::from_secs(1);
+        let stale = ClaimToken::new(
+            claimed[0].leased_until + Duration::from_secs(1),
+            claimed[0].attempts,
+        );
 
         let applied = store
             .mark_dead_lettered(schedule_id, "stale", stale)
@@ -833,6 +850,28 @@ mod tests {
         assert!(!applied, "a stale token must not apply");
         let snapshot = store.inspect(schedule_id).await.unwrap().unwrap();
         assert_eq!(snapshot.status, ScheduleStatus::Pending);
+    }
+
+    /// #698: two claims can carry the same deadline, here with an empty lease.
+    /// The attempt number still tells them apart.
+    #[tokio::test]
+    async fn a_claim_sharing_the_deadline_of_the_current_one_is_a_no_op() {
+        let store = InMemoryScheduleStore::default();
+        let schedule_id = insert_delay(&store, base(), 5).await;
+        let stale = store.claim_due(base(), 10, Duration::ZERO).await.unwrap();
+        let current = store.claim_due(base(), 10, Duration::ZERO).await.unwrap();
+        assert_eq!(stale[0].leased_until, current[0].leased_until);
+
+        let stale_applied = store
+            .mark_delivered(schedule_id, stale[0].claim_token())
+            .await
+            .unwrap();
+        assert!(!stale_applied, "a superseded claim must not apply");
+        let current_applied = store
+            .mark_delivered(schedule_id, current[0].claim_token())
+            .await
+            .unwrap();
+        assert!(current_applied, "the current claim must apply");
     }
 
     /// Zombie scenario: worker A claims with a short lease and stalls past
@@ -852,14 +891,14 @@ mod tests {
         let short_lease = Duration::from_secs(1);
         let claimed_by_a = store.claim_due(base(), 10, short_lease).await.unwrap();
         assert_eq!(claimed_by_a.len(), 1);
-        let a_token = claimed_by_a[0].leased_until;
+        let a_token = claimed_by_a[0].claim_token();
 
         // A's lease has since expired; B reclaims the same occurrence with a
         // fresh token.
         let reclaim_at = base() + Duration::from_secs(2);
         let claimed_by_b = store.claim_due(reclaim_at, 10, LEASE).await.unwrap();
         assert_eq!(claimed_by_b.len(), 1);
-        let b_token = claimed_by_b[0].leased_until;
+        let b_token = claimed_by_b[0].claim_token();
         assert_ne!(a_token, b_token, "B must hold a token distinct from A's");
 
         // B delivers successfully: the cron schedule advances to T+1.

@@ -726,7 +726,7 @@ async fn scheduler_dead_letter_list_and_replay_round_trip() {
         .insert(&message, 5)
         .await
         .expect("insert must succeed");
-    // Dead-lettering is fenced on the lease a claim stamps, so the occurrence
+    // Dead-lettering is fenced on the token of a claim, so the occurrence
     // is claimed first to obtain that token.
     let claimed = store
         .claim_due(
@@ -736,12 +736,12 @@ async fn scheduler_dead_letter_list_and_replay_round_trip() {
         )
         .await
         .expect("claim must succeed");
-    let lease = claimed
+    let claim = claimed
         .first()
         .expect("the seeded occurrence must be claimable")
-        .leased_until;
+        .claim_token();
     let applied = store
-        .mark_dead_lettered(message.schedule_id, "boom", lease)
+        .mark_dead_lettered(message.schedule_id, "boom", claim)
         .await
         .expect("mark_dead_lettered must succeed");
     assert!(applied, "the freshly claimed lease must still be valid");

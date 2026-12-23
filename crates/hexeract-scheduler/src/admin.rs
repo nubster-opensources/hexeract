@@ -149,7 +149,7 @@ mod tests {
             .expect("claim delivered");
         assert_eq!(claimed.len(), 1);
         let applied = store
-            .mark_delivered(delivered, claimed[0].leased_until)
+            .mark_delivered(delivered, claimed[0].claim_token())
             .await
             .expect("deliver");
         assert!(applied, "the freshly claimed lease must still be valid");
@@ -170,7 +170,7 @@ mod tests {
         let claimed = store.claim_due(base(), 10, LEASE).await.expect("claim");
         assert_eq!(claimed.len(), 1);
         let applied = store
-            .mark_dead_lettered(dead, "boom", claimed[0].leased_until)
+            .mark_dead_lettered(dead, "boom", claimed[0].claim_token())
             .await
             .expect("dead");
         assert!(applied, "the freshly claimed lease must still be valid");
@@ -191,7 +191,7 @@ mod tests {
             .await
             .expect("claim first");
         store
-            .mark_dead_lettered(first, "first", claimed_first[0].leased_until)
+            .mark_dead_lettered(first, "first", claimed_first[0].claim_token())
             .await
             .expect("dead letter first");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -201,7 +201,7 @@ mod tests {
             .await
             .expect("claim second");
         store
-            .mark_dead_lettered(second, "second", claimed_second[0].leased_until)
+            .mark_dead_lettered(second, "second", claimed_second[0].claim_token())
             .await
             .expect("dead letter second");
 
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].attempts, 1);
         let applied = store
-            .mark_dead_lettered(dead, "boom", claimed[0].leased_until)
+            .mark_dead_lettered(dead, "boom", claimed[0].claim_token())
             .await
             .expect("dead");
         assert!(applied, "the freshly claimed lease must still be valid");
@@ -245,7 +245,7 @@ mod tests {
         let dead = insert_delay(&store, base(), 5).await;
         let claimed = store.claim_due(base(), 10, LEASE).await.expect("claim");
         store
-            .mark_dead_lettered(dead, "boom", claimed[0].leased_until)
+            .mark_dead_lettered(dead, "boom", claimed[0].claim_token())
             .await
             .expect("dead");
         store.replay(dead).await.expect("replay");
