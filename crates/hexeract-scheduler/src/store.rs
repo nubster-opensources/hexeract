@@ -4,6 +4,7 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 use crate::error::SchedulerError;
+use crate::lease::ClaimToken;
 use crate::lease::LeasedOccurrence;
 use crate::schedule::ScheduledMessage;
 use crate::snapshot::ScheduleSnapshot;
@@ -64,16 +65,17 @@ pub const DEAD_LETTER_EXHAUSTED_MESSAGE: &str =
 /// # Fencing
 ///
 /// Every acknowledgement ([`Self::mark_delivered`], [`Self::reschedule`],
-/// [`Self::mark_failed`] and [`Self::mark_dead_lettered`]) takes the `lease`
-/// a prior [`Self::claim_due`] stamped on the occurrence (carried on
-/// [`LeasedOccurrence::leased_until`]) and only applies when the row still
-/// carries exactly that lease. A worker whose lease has expired before it
-/// gets around to acknowledging (a zombie: paused on I/O, descheduled by the
-/// OS, or simply slower than the lease window) can no longer corrupt the
-/// state written by whichever worker reclaimed the occurrence in the
-/// meantime. `Ok(true)` means the acknowledgement was applied; `Ok(false)`
-/// is not an error, it is the signal that another worker now owns this
-/// occurrence, and the caller should move on without retrying locally.
+/// [`Self::mark_failed`] and [`Self::mark_dead_lettered`]) takes the
+/// [`ClaimToken`] of a prior [`Self::claim_due`]
+/// ([`LeasedOccurrence::claim_token`]) and only applies when the row still
+/// carries both the lease deadline and the attempt number of that token. A
+/// worker whose lease has expired before it gets around to acknowledging (a
+/// zombie: paused on I/O, descheduled by the OS, or simply slower than the
+/// lease window) can no longer corrupt the state written by whichever worker
+/// reclaimed the occurrence in the meantime. `Ok(true)` means the
+/// acknowledgement was applied; `Ok(false)` is not an error, it is the signal
+/// that another worker now owns this occurrence, and the caller should move on
+/// without retrying locally.
 #[trait_variant::make(Send)]
 pub trait ScheduleStore: Send + Sync + 'static {
     /// Persist a new schedule with the given attempt budget.
@@ -95,6 +97,9 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// leased or exhausted are excluded. See the trait-level documentation
     /// for the crash-safety contract.
     ///
+    /// The oldest due occurrences are claimed first, and the batch is returned
+    /// in ascending `scheduled_for` order.
+    ///
     /// # Errors
     ///
     /// Returns [`SchedulerError::Database`] if the backend fails to claim,
@@ -108,8 +113,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
 
     /// Mark a one-shot schedule as delivered and release its lease.
     ///
-    /// Applies only when the schedule is still `Pending` and `leased_until`
-    /// still equals `lease`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is still `Pending` and still carries
+    /// `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -119,14 +124,14 @@ pub trait ScheduleStore: Send + Sync + 'static {
     async fn mark_delivered(
         &self,
         schedule_id: Uuid,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError>;
 
     /// Advance a recurring schedule to its `next` occurrence, resetting the
     /// attempt counter and releasing the lease.
     ///
-    /// Applies only when the schedule is still `Pending` and `leased_until`
-    /// still equals `lease`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is still `Pending` and still carries
+    /// `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -137,7 +142,7 @@ pub trait ScheduleStore: Send + Sync + 'static {
         &self,
         schedule_id: Uuid,
         next: SystemTime,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError>;
 
     /// Record a failed delivery attempt and defer the next claim by
@@ -154,8 +159,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// The occurrence is reclaimed once the new `leased_until` has passed, as
     /// long as it still has attempt budget.
     ///
-    /// Applies only when the schedule is still `Pending` and `leased_until`
-    /// still equals `lease`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is still `Pending` and still carries
+    /// `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -167,14 +172,14 @@ pub trait ScheduleStore: Send + Sync + 'static {
         schedule_id: Uuid,
         retry_in: Duration,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError>;
 
     /// Move a schedule to the dead-letter state, recording the last error
     /// and releasing the lease.
     ///
-    /// Applies only when the schedule is still `Pending` and `leased_until`
-    /// still equals `lease`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is still `Pending` and still carries
+    /// `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -185,7 +190,7 @@ pub trait ScheduleStore: Send + Sync + 'static {
         &self,
         schedule_id: Uuid,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError>;
 
     /// Dead-letter every non-terminal, non-paused schedule whose attempt
@@ -212,17 +217,16 @@ pub trait ScheduleStore: Send + Sync + 'static {
     ///
     /// The worker calls this once, when it is cancelled in the middle of a
     /// batch, with every occurrence it has not dispatched. `claims` pairs each
-    /// `schedule_id` with the `lease` its claim stamped
-    /// ([`LeasedOccurrence::leased_until`]). A released occurrence is claimable
+    /// `schedule_id` with the token of its claim
+    /// ([`LeasedOccurrence::claim_token`]). A released occurrence is claimable
     /// at once and its attempt counter goes back to the value it had before the
     /// claim, so a shutdown does not consume its attempt budget.
     ///
-    /// Applies to a schedule only when it is still `Pending` and
-    /// `leased_until` still equals `lease`; see the trait-level fencing
-    /// documentation. Returns the number of occurrences released; a lower count
-    /// than `claims` means that the others were reclaimed or settled in the
-    /// meantime, which is not an error. The caller must not settle an
-    /// occurrence it has released.
+    /// Applies to a schedule only when it is still `Pending` and still carries
+    /// the token; see the trait-level fencing documentation. Returns the number
+    /// of occurrences released; a lower count than `claims` means that the
+    /// others were reclaimed or settled in the meantime, which is not an error.
+    /// The caller must not settle an occurrence it has released.
     ///
     /// The default implementation releases nothing: the occurrences wait for
     /// their lease to expire and keep the attempt the claim counted, so
@@ -235,7 +239,7 @@ pub trait ScheduleStore: Send + Sync + 'static {
     // default body on one. Implementors can still write `async fn release`.
     fn release(
         &self,
-        _claims: &[(Uuid, SystemTime)],
+        _claims: &[(Uuid, ClaimToken)],
     ) -> impl Future<Output = Result<u64, SchedulerError>> + Send {
         async { Ok(0) }
     }

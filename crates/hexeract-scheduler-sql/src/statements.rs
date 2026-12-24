@@ -181,48 +181,51 @@ pub(crate) fn mysql_claim_reselect_sql(table: &str, n: usize) -> String {
 }
 
 /// Mark a one-shot schedule delivered and release its lease, only if it is
-/// not already terminal or cancelled and the row still carries exactly the
-/// lease (parameter 2) the caller's claim stamped on it.
+/// not already terminal or cancelled and the row still carries the lease
+/// (parameter 2) and the attempt number (parameter 3) of the caller's claim.
 ///
-/// The `leased_until = {lease}` fencing predicate is the store-side half of
-/// the crash-safety contract: a worker whose lease has since been reclaimed
-/// by another worker (see [`crate::postgres::PgScheduleStore::mark_delivered`]
-/// and its siblings) updates zero rows instead of clobbering the new owner's
-/// state.
+/// The `leased_until = {lease} AND attempts = {attempts}` fencing predicate is
+/// the store-side half of the crash-safety contract: a worker whose lease has
+/// since been reclaimed by another worker (see
+/// [`crate::postgres::PgScheduleStore::mark_delivered`] and its siblings)
+/// updates zero rows instead of clobbering the new owner's state.
 pub(crate) fn mark_delivered_sql(dialect: Dialect, table: &str) -> String {
     let qtable = dialect.quote_identifier(table);
     let now = dialect.now_expr();
     let id = dialect.placeholder(1);
     let lease = dialect.placeholder(2);
+    let attempts = dialect.placeholder(3);
     format!(
         "UPDATE {qtable} SET delivered_at = {now}, leased_until = NULL \
-         WHERE schedule_id = {id} AND leased_until = {lease} \
+         WHERE schedule_id = {id} AND leased_until = {lease} AND attempts = {attempts} \
            AND delivered_at IS NULL AND cancelled_at IS NULL AND dead_lettered_at IS NULL"
     )
 }
 
-/// Advance a recurring schedule to its next occurrence (parameter 1), reset
-/// the attempt counter and release the lease, only if it is not terminal or
-/// cancelled and the row still carries exactly the lease (parameter 3) the
-/// caller's claim stamped on it. See [`mark_delivered_sql`] for the fencing
-/// rationale.
+/// Advance a recurring schedule to its next occurrence (parameter 1), reset the
+/// attempt counter and release the lease, only if it is not terminal or
+/// cancelled and the row still carries the lease (parameter 3) and the attempt
+/// number (parameter 4) of the caller's claim. See [`mark_delivered_sql`] for
+/// the fencing rationale.
 pub(crate) fn reschedule_sql(dialect: Dialect, table: &str) -> String {
     let qtable = dialect.quote_identifier(table);
     let next = dialect.placeholder(1);
     let id = dialect.placeholder(2);
     let lease = dialect.placeholder(3);
+    let attempts = dialect.placeholder(4);
     format!(
         "UPDATE {qtable} \
          SET scheduled_for = {next}, attempts = 0, leased_until = NULL, last_error = NULL \
-         WHERE schedule_id = {id} AND leased_until = {lease} \
+         WHERE schedule_id = {id} AND leased_until = {lease} AND attempts = {attempts} \
            AND delivered_at IS NULL AND cancelled_at IS NULL AND dead_lettered_at IS NULL"
     )
 }
 
 /// Defer the next claim of a failed occurrence by pushing `leased_until`
 /// forward to the database clock plus a bound retry interval (parameter 1),
-/// recording the last error (parameter 2), only if the row still carries
-/// exactly the lease (parameter 4) the caller's claim stamped on it.
+/// recording the last error (parameter 2), only if the row still carries the
+/// lease (parameter 4) and the attempt number (parameter 5) of the caller's
+/// claim.
 ///
 /// Semantics:
 /// - Sets `leased_until` to the **database** clock plus the bound interval,
@@ -232,7 +235,7 @@ pub(crate) fn reschedule_sql(dialect: Dialect, table: &str) -> String {
 /// - Sets `last_error = error` for observability.
 /// - Does NOT touch `attempts`, `scheduled_for`, or `status`: the attempt was
 ///   already counted at claim time, and the schedule stays pending.
-/// - Fenced on `leased_until = {lease}`; see [`mark_delivered_sql`].
+/// - Fenced on the claim; see [`mark_delivered_sql`].
 /// - Idempotent: a zero-row UPDATE when no pending schedule matches is fine.
 pub(crate) fn mark_failed_sql(dialect: Dialect, table: &str) -> String {
     let qtable = dialect.quote_identifier(table);
@@ -240,27 +243,29 @@ pub(crate) fn mark_failed_sql(dialect: Dialect, table: &str) -> String {
     let error = dialect.placeholder(2);
     let id = dialect.placeholder(3);
     let lease = dialect.placeholder(4);
+    let attempts = dialect.placeholder(5);
     format!(
         "UPDATE {qtable} \
          SET leased_until = {retry_in}, last_error = {error} \
-         WHERE schedule_id = {id} AND leased_until = {lease} \
+         WHERE schedule_id = {id} AND leased_until = {lease} AND attempts = {attempts} \
            AND delivered_at IS NULL AND cancelled_at IS NULL AND dead_lettered_at IS NULL"
     )
 }
 
 /// Move a schedule to the dead-letter state with the last error (parameter 1),
 /// only if it is not already terminal or cancelled and the row still carries
-/// exactly the lease (parameter 3) the caller's claim stamped on it. See
-/// [`mark_delivered_sql`] for the fencing rationale.
+/// the lease (parameter 3) and the attempt number (parameter 4) of the caller's
+/// claim. See [`mark_delivered_sql`] for the fencing rationale.
 pub(crate) fn mark_dead_lettered_sql(dialect: Dialect, table: &str) -> String {
     let qtable = dialect.quote_identifier(table);
     let now = dialect.now_expr();
     let error = dialect.placeholder(1);
     let id = dialect.placeholder(2);
     let lease = dialect.placeholder(3);
+    let attempts = dialect.placeholder(4);
     format!(
         "UPDATE {qtable} SET dead_lettered_at = {now}, last_error = {error}, leased_until = NULL \
-         WHERE schedule_id = {id} AND leased_until = {lease} \
+         WHERE schedule_id = {id} AND leased_until = {lease} AND attempts = {attempts} \
            AND delivered_at IS NULL AND cancelled_at IS NULL AND dead_lettered_at IS NULL"
     )
 }
@@ -291,30 +296,34 @@ pub(crate) fn dead_letter_exhausted_sql(dialect: Dialect, table: &str) -> String
 /// Undo the claim of `n` occurrences that were never dispatched: release the
 /// lease and give the attempt back.
 ///
-/// Each row is matched on the `(schedule_id, leased_until)` pair its claim
-/// stamped; see [`mark_delivered_sql`] for the fencing rationale. `attempts > 0`
-/// keeps the counter from going negative. PostgreSQL binds two parallel arrays
-/// (`$1` UUIDs, `$2` timestamps); MySQL and SQLite bind one pair per occurrence.
+/// Each row is matched on the `(schedule_id, leased_until, attempts)` triple
+/// its claim stamped; see [`mark_delivered_sql`] for the fencing rationale.
+/// `attempts > 0` keeps the counter from going negative. PostgreSQL binds three
+/// parallel arrays (`$1` UUIDs, `$2` timestamps, `$3` attempts); MySQL and
+/// SQLite bind one triple per occurrence.
 pub(crate) fn release_sql(dialect: Dialect, table: &str, n: usize) -> String {
     let qtable = dialect.quote_identifier(table);
     let update = format!("UPDATE {qtable} SET leased_until = NULL, attempts = attempts - 1");
     let unsettled = "attempts > 0 \
            AND delivered_at IS NULL AND cancelled_at IS NULL AND dead_lettered_at IS NULL";
-    let pairs = vec!["(?, ?)"; n].join(", ");
+    let claims = vec!["(?, ?, ?)"; n].join(", ");
     match dialect {
         Dialect::Postgres => format!(
-            "{update} FROM UNNEST($1::uuid[], $2::timestamptz[]) \
-                 AS claimed(claimed_schedule_id, claimed_lease) \
+            "{update} FROM UNNEST($1::uuid[], $2::timestamptz[], $3::integer[]) \
+                 AS claimed(claimed_schedule_id, claimed_lease, claimed_attempts) \
              WHERE schedule_id = claimed.claimed_schedule_id \
                AND leased_until = claimed.claimed_lease \
+               AND attempts = claimed.claimed_attempts \
                AND {unsettled}"
         ),
         Dialect::Sqlite => {
             format!(
-                "{update} WHERE (schedule_id, leased_until) IN (VALUES {pairs}) AND {unsettled}"
+                "{update} WHERE (schedule_id, leased_until, attempts) IN (VALUES {claims}) AND {unsettled}"
             )
         }
-        _ => format!("{update} WHERE (schedule_id, leased_until) IN ({pairs}) AND {unsettled}"),
+        _ => format!(
+            "{update} WHERE (schedule_id, leased_until, attempts) IN ({claims}) AND {unsettled}"
+        ),
     }
 }
 
@@ -581,40 +590,57 @@ mod tests {
                 "{dialect:?}: {sql}"
             );
             let fence = match dialect {
-                Dialect::Postgres => "leased_until = claimed.claimed_lease",
-                Dialect::Sqlite => "(schedule_id, leased_until) IN (VALUES (?, ?), (?, ?))",
-                _ => "(schedule_id, leased_until) IN ((?, ?), (?, ?))",
+                Dialect::Postgres => {
+                    "leased_until = claimed.claimed_lease AND attempts = claimed.claimed_attempts"
+                }
+                Dialect::Sqlite => {
+                    "(schedule_id, leased_until, attempts) IN (VALUES (?, ?, ?), (?, ?, ?))"
+                }
+                _ => "(schedule_id, leased_until, attempts) IN ((?, ?, ?), (?, ?, ?))",
             };
             assert!(sql.contains(fence), "{dialect:?}: {sql}");
         }
     }
 
     #[test]
-    fn the_four_acknowledgements_fence_on_the_caller_held_lease() {
-        // #352: an ack must only apply while the row still carries exactly
-        // the lease the caller's claim stamped on it, so a zombie worker
+    fn the_four_acknowledgements_fence_on_the_caller_held_claim() {
+        // #352: an ack must only apply while the row still carries the
+        // lease and the attempt number of the caller's claim (#698), so a
+        // zombie worker
         // whose lease was reclaimed cannot clobber the new owner's state.
         for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
             let ph = |i| dialect.placeholder(i);
             assert!(
-                mark_delivered_sql(dialect, "scheduled_messages")
-                    .contains(&format!("leased_until = {}", ph(2))),
-                "{dialect:?} mark_delivered must fence on leased_until"
+                mark_delivered_sql(dialect, "scheduled_messages").contains(&format!(
+                    "leased_until = {} AND attempts = {}",
+                    ph(2),
+                    ph(3)
+                )),
+                "{dialect:?} mark_delivered must fence on the claim"
             );
             assert!(
-                reschedule_sql(dialect, "scheduled_messages")
-                    .contains(&format!("leased_until = {}", ph(3))),
-                "{dialect:?} reschedule must fence on leased_until"
+                reschedule_sql(dialect, "scheduled_messages").contains(&format!(
+                    "leased_until = {} AND attempts = {}",
+                    ph(3),
+                    ph(4)
+                )),
+                "{dialect:?} reschedule must fence on the claim"
             );
             assert!(
-                mark_failed_sql(dialect, "scheduled_messages")
-                    .contains(&format!("leased_until = {}", ph(4))),
-                "{dialect:?} mark_failed must fence on leased_until"
+                mark_failed_sql(dialect, "scheduled_messages").contains(&format!(
+                    "leased_until = {} AND attempts = {}",
+                    ph(4),
+                    ph(5)
+                )),
+                "{dialect:?} mark_failed must fence on the claim"
             );
             assert!(
-                mark_dead_lettered_sql(dialect, "scheduled_messages")
-                    .contains(&format!("leased_until = {}", ph(3))),
-                "{dialect:?} mark_dead_lettered must fence on leased_until"
+                mark_dead_lettered_sql(dialect, "scheduled_messages").contains(&format!(
+                    "leased_until = {} AND attempts = {}",
+                    ph(3),
+                    ph(4)
+                )),
+                "{dialect:?} mark_dead_lettered must fence on the claim"
             );
         }
     }
@@ -629,7 +655,11 @@ mod tests {
             "must defer via the DB-clock interval expression: {pg}"
         );
         assert!(pg.contains("last_error = $2"), "must record error: {pg}");
-        assert!(!pg.contains("attempts ="), "must not modify attempts: {pg}");
+        let (assignments, _) = pg.split_once("WHERE").expect("a WHERE clause");
+        assert!(
+            !assignments.contains("attempts"),
+            "must not modify attempts: {pg}"
+        );
         assert!(
             !pg.contains("scheduled_for"),
             "must not modify scheduled_for: {pg}"

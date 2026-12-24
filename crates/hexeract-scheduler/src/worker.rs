@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::SchedulerError;
+use crate::lease::ClaimToken;
 use crate::lease::LeasedOccurrence;
 use crate::schedule::ScheduledMessage;
 use crate::sink::ScheduleSink;
@@ -200,9 +201,9 @@ where
     /// longer than [`RELEASE_TIMEOUT`].
     async fn release_undispatched(&self, occurrences: &[LeasedOccurrence]) {
         let undispatched = occurrences.len();
-        let claims: Vec<(Uuid, SystemTime)> = occurrences
+        let claims: Vec<(Uuid, ClaimToken)> = occurrences
             .iter()
-            .map(|occurrence| (occurrence.message.schedule_id, occurrence.leased_until))
+            .map(|occurrence| (occurrence.message.schedule_id, occurrence.claim_token()))
             .collect();
         match tokio::time::timeout(RELEASE_TIMEOUT, self.store.release(&claims)).await {
             Ok(Ok(released)) => tracing::info!(
@@ -286,17 +287,17 @@ where
     /// Acknowledge a successful dispatch: deliver a one-shot schedule, or
     /// advance a recurring one to its next occurrence.
     ///
-    /// Both acknowledgements are fenced on `occurrence.leased_until`: if the
+    /// Both acknowledgements are fenced on the occurrence's claim token: if the
     /// lease was reclaimed by another worker in the meantime, the store
     /// reports `Ok(false)` and this occurrence is left alone rather than
     /// clobbering whatever the new owner has since written.
     async fn on_success(&self, occurrence: &LeasedOccurrence) -> Result<(), SchedulerError> {
         let message = &occurrence.message;
-        let lease = occurrence.leased_until;
+        let claim = occurrence.claim_token();
         let applied = match &message.trigger {
             Trigger::Delay(_) => {
                 self.store
-                    .mark_delivered(message.schedule_id, lease)
+                    .mark_delivered(message.schedule_id, claim)
                     .await?
             }
             Trigger::Cron(expression) => {
@@ -308,12 +309,12 @@ where
                             "scheduled occurrence rescheduled"
                         );
                         self.store
-                            .reschedule(message.schedule_id, next, lease)
+                            .reschedule(message.schedule_id, next, claim)
                             .await?
                     }
                     None => {
                         self.store
-                            .mark_delivered(message.schedule_id, lease)
+                            .mark_delivered(message.schedule_id, claim)
                             .await?
                     }
                 }
@@ -331,7 +332,7 @@ where
     /// Apply a failed dispatch: retry with backoff, or dead-letter once the
     /// attempt budget is exhausted.
     ///
-    /// Both outcomes are fenced on `occurrence.leased_until`, see
+    /// Both outcomes are fenced on the occurrence's claim token, see
     /// [`Self::on_success`].
     async fn on_failure(
         &self,
@@ -340,7 +341,7 @@ where
     ) -> Result<(), SchedulerError> {
         let schedule_id = occurrence.message.schedule_id;
         let reason = error.to_string();
-        let lease = occurrence.leased_until;
+        let claim = occurrence.claim_token();
         let applied = if occurrence.is_exhausted() {
             tracing::error!(
                 schedule_id = %schedule_id,
@@ -349,7 +350,7 @@ where
                 "scheduled occurrence dead-lettered"
             );
             self.store
-                .mark_dead_lettered(schedule_id, &reason, lease)
+                .mark_dead_lettered(schedule_id, &reason, claim)
                 .await?
         } else {
             tracing::warn!(
@@ -360,7 +361,7 @@ where
             );
             let delay = self.next_retry_delay(occurrence.attempts);
             self.store
-                .mark_failed(schedule_id, delay, &reason, lease)
+                .mark_failed(schedule_id, delay, &reason, claim)
                 .await?
         };
         if !applied {
@@ -374,8 +375,13 @@ where
 
     /// Compute the next retry delay: bounded exponential backoff with optional
     /// full jitter, overflow-safe.
+    ///
+    /// `attempts` is the counter the claim already advanced, so it is 1 on the
+    /// first failure, which waits `retry_base_delay`.
     fn next_retry_delay(&self, attempts: u32) -> Duration {
-        let factor = 1u32.checked_shl(attempts).unwrap_or(u32::MAX);
+        let factor = 1u32
+            .checked_shl(attempts.saturating_sub(1))
+            .unwrap_or(u32::MAX);
         let capped = self
             .config
             .retry_base_delay
@@ -408,6 +414,7 @@ impl std::error::Error for DispatchTimedOut {}
 mod tests {
     use super::{SchedulerWorker, SchedulerWorkerConfig};
     use crate::error::SchedulerError;
+    use crate::lease::ClaimToken;
     use crate::lease::LeasedOccurrence;
     use crate::memory::InMemoryScheduleStore;
     use crate::schedule::ScheduledMessage;
@@ -555,6 +562,21 @@ mod tests {
         assert_eq!(again, 0);
     }
 
+    #[test]
+    fn the_first_retry_waits_the_base_delay_then_doubles_up_to_the_cap() {
+        let config = SchedulerWorkerConfig {
+            retry_base_delay: Duration::from_secs(1),
+            retry_max_delay: Duration::from_secs(5),
+            ..test_config()
+        };
+        let worker = SchedulerWorker::new(InMemoryScheduleStore::new(), FailingSink, config);
+
+        // `attempts` already counts the attempt that has just failed.
+        let delays = [1, 2, 3, 4, u32::MAX].map(|attempts| worker.next_retry_delay(attempts));
+
+        assert_eq!(delays, [1, 2, 4, 5, 5].map(Duration::from_secs));
+    }
+
     #[tokio::test]
     async fn dead_letters_an_exhausted_dispatch() {
         let store = InMemoryScheduleStore::new();
@@ -689,18 +711,18 @@ mod tests {
         async fn mark_delivered(
             &self,
             schedule_id: Uuid,
-            lease: SystemTime,
+            claim: ClaimToken,
         ) -> Result<bool, SchedulerError> {
-            self.inner.mark_delivered(schedule_id, lease).await
+            self.inner.mark_delivered(schedule_id, claim).await
         }
 
         async fn reschedule(
             &self,
             schedule_id: Uuid,
             next: SystemTime,
-            lease: SystemTime,
+            claim: ClaimToken,
         ) -> Result<bool, SchedulerError> {
-            self.inner.reschedule(schedule_id, next, lease).await
+            self.inner.reschedule(schedule_id, next, claim).await
         }
 
         async fn mark_failed(
@@ -708,10 +730,10 @@ mod tests {
             schedule_id: Uuid,
             retry_in: Duration,
             error: &str,
-            lease: SystemTime,
+            claim: ClaimToken,
         ) -> Result<bool, SchedulerError> {
             self.inner
-                .mark_failed(schedule_id, retry_in, error, lease)
+                .mark_failed(schedule_id, retry_in, error, claim)
                 .await
         }
 
@@ -719,10 +741,10 @@ mod tests {
             &self,
             schedule_id: Uuid,
             error: &str,
-            lease: SystemTime,
+            claim: ClaimToken,
         ) -> Result<bool, SchedulerError> {
             self.inner
-                .mark_dead_lettered(schedule_id, error, lease)
+                .mark_dead_lettered(schedule_id, error, claim)
                 .await
         }
 
@@ -753,7 +775,7 @@ mod tests {
             self.inner.resume(schedule_id, next).await
         }
 
-        async fn release(&self, _claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+        async fn release(&self, _claims: &[(Uuid, ClaimToken)]) -> Result<u64, SchedulerError> {
             self.releases.fetch_add(1, Ordering::SeqCst);
             if self.hangs {
                 std::future::pending::<()>().await;
@@ -981,7 +1003,7 @@ mod tests {
             .expect("reclaim succeeds");
         assert_eq!(reclaimed.len(), 1);
         let applied = store
-            .mark_delivered(schedule_id, reclaimed[0].leased_until)
+            .mark_delivered(schedule_id, reclaimed[0].claim_token())
             .await
             .expect("delivery succeeds");
         assert!(applied);

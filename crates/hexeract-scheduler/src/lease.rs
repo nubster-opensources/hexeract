@@ -24,6 +24,42 @@ pub struct LeasedOccurrence {
     pub leased_until: SystemTime,
 }
 
+/// Proof of one claim, required to settle or release the claimed occurrence.
+///
+/// Obtained from [`LeasedOccurrence::claim_token`]. A store applies an
+/// acknowledgement only while the schedule still carries both values: the lease
+/// deadline alone is not enough, because two claims of the same schedule can end
+/// at the same instant within the precision of the backend's timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct ClaimToken {
+    leased_until: SystemTime,
+    attempts: u32,
+}
+
+impl ClaimToken {
+    /// Build a token from the lease deadline and the attempt number a claim
+    /// stamped.
+    pub fn new(leased_until: SystemTime, attempts: u32) -> Self {
+        Self {
+            leased_until,
+            attempts,
+        }
+    }
+
+    /// Lease deadline the claim stamped.
+    #[must_use]
+    pub fn leased_until(&self) -> SystemTime {
+        self.leased_until
+    }
+
+    /// Attempt number the claim stamped, counting the claim itself.
+    #[must_use]
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+}
+
 impl LeasedOccurrence {
     /// Build a leased occurrence from its parts.
     ///
@@ -41,6 +77,11 @@ impl LeasedOccurrence {
             max_attempts,
             leased_until,
         }
+    }
+
+    /// The token that settles or releases this claim.
+    pub fn claim_token(&self) -> ClaimToken {
+        ClaimToken::new(self.leased_until, self.attempts)
     }
 
     /// The stable identity of this occurrence, the deduplication key for

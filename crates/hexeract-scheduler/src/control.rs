@@ -268,8 +268,8 @@ mod tests {
             .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
             .await
             .unwrap();
-        let lease = claimed[0].leased_until;
-        let applied = store.mark_delivered(id, lease).await.unwrap();
+        let claim = claimed[0].claim_token();
+        let applied = store.mark_delivered(id, claim).await.unwrap();
         assert!(applied, "the freshly claimed lease must still be valid");
 
         // Cancel must be a no-op (no ScheduleNotFound, no status change).

@@ -86,13 +86,13 @@ impl Target {
 pub trait ScheduleStore: Send + Sync + 'static {
     async fn insert(&self, message: &ScheduledMessage, max_attempts: u32) -> Result<(), SchedulerError>;
     async fn claim_due(&self, now: SystemTime, batch_size: usize, lease: Duration) -> Result<Vec<LeasedOccurrence>, SchedulerError>;
-    async fn mark_delivered(&self, schedule_id: Uuid, lease: SystemTime) -> Result<bool, SchedulerError>;
-    async fn reschedule(&self, schedule_id: Uuid, next: SystemTime, lease: SystemTime) -> Result<bool, SchedulerError>;
-    async fn mark_failed(&self, schedule_id: Uuid, retry_in: Duration, error: &str, lease: SystemTime) -> Result<bool, SchedulerError>;
-    async fn mark_dead_lettered(&self, schedule_id: Uuid, error: &str, lease: SystemTime) -> Result<bool, SchedulerError>;
+    async fn mark_delivered(&self, schedule_id: Uuid, claim: ClaimToken) -> Result<bool, SchedulerError>;
+    async fn reschedule(&self, schedule_id: Uuid, next: SystemTime, claim: ClaimToken) -> Result<bool, SchedulerError>;
+    async fn mark_failed(&self, schedule_id: Uuid, retry_in: Duration, error: &str, claim: ClaimToken) -> Result<bool, SchedulerError>;
+    async fn mark_dead_lettered(&self, schedule_id: Uuid, error: &str, claim: ClaimToken) -> Result<bool, SchedulerError>;
     async fn dead_letter_exhausted(&self) -> Result<u64, SchedulerError>;
     // Default implementation: releases nothing. Implement it as an `async fn`.
-    fn release(&self, claims: &[(Uuid, SystemTime)]) -> impl Future<Output = Result<u64, SchedulerError>> + Send;
+    fn release(&self, claims: &[(Uuid, ClaimToken)]) -> impl Future<Output = Result<u64, SchedulerError>> + Send;
     async fn cancel(&self, schedule_id: Uuid) -> Result<(), SchedulerError>;
     async fn set_paused(&self, schedule_id: Uuid, paused: bool) -> Result<(), SchedulerError>;
     async fn inspect(&self, schedule_id: Uuid) -> Result<Option<ScheduleSnapshot>, SchedulerError>;
@@ -107,11 +107,11 @@ pub trait ScheduleAdmin: ScheduleStore {
 }
 ```
 
-`ScheduleStore` is the backend-agnostic persistence contract: `claim_due` atomically selects due, unleased, eligible occurrences, advancing their attempt counter and stamping a fresh lease, which is what makes at-least-once delivery crash-safe. `ScheduleAdmin` extends it with the operator surface (listing and dead-letter replay), kept separate so the worker hot path never depends on it. Both are backend-facing contracts; application code drives a schedule's lifecycle through `SchedulerControl` instead.
+`ScheduleStore` is the backend-agnostic persistence contract: `claim_due` atomically selects due, unleased, eligible occurrences, advancing their attempt counter and stamping a fresh lease, which is what makes at-least-once delivery crash-safe. It takes the oldest due occurrences first and returns them in ascending `scheduled_for` order. `ScheduleAdmin` extends it with the operator surface (listing and dead-letter replay), kept separate so the worker hot path never depends on it. Both are backend-facing contracts; application code drives a schedule's lifecycle through `SchedulerControl` instead.
 
 #### Fencing
 
-`mark_delivered`, `reschedule`, `mark_failed` and `mark_dead_lettered` all take the `lease` a prior `claim_due` stamped on the occurrence (`LeasedOccurrence::leased_until`) and only apply the acknowledgement when the row still carries exactly that lease. A worker whose lease has expired before it gets around to acknowledging (a zombie: paused on I/O, descheduled by the OS, or simply slower than the lease window) can no longer corrupt the state written by whichever worker reclaimed the occurrence in the meantime. `Ok(true)` means the acknowledgement was applied; `Ok(false)` is not an error, it is the signal that another worker now owns this occurrence, and the caller should move on without retrying locally.
+`mark_delivered`, `reschedule`, `mark_failed` and `mark_dead_lettered` all take the `ClaimToken` of a prior `claim_due` (`LeasedOccurrence::claim_token()`) and only apply the acknowledgement when the row still carries both the lease deadline and the attempt number of that token. A custom store reads them with `ClaimToken::leased_until()` and `ClaimToken::attempts()` and must compare both. A worker whose lease has expired before it gets around to acknowledging (a zombie: paused on I/O, descheduled by the OS, or simply slower than the lease window) can no longer corrupt the state written by whichever worker reclaimed the occurrence in the meantime. `Ok(true)` means the acknowledgement was applied; `Ok(false)` is not an error, it is the signal that another worker now owns this occurrence, and the caller should move on without retrying locally.
 
 `mark_failed` takes `retry_in`, a delay from now, rather than an absolute instant: the backend adds it to its own database clock when computing the new `leased_until`, so the retry deadline stays immune to skew between the worker host and the database host, mirroring how `claim_due` anchors its own lease.
 
@@ -128,7 +128,7 @@ pub struct LeasedOccurrence {
 }
 ```
 
-`attempts` counts the delivery tries consumed so far, including the one this claim represents; once it reaches `max_attempts` the worker promotes the occurrence to the dead-letter state instead of rescheduling. `leased_until` is the instant the claim holds the row until: another worker may re-claim the occurrence only after the lease expires, which is how a crashed worker's in-flight occurrences become eligible again without being lost.
+`attempts` counts the delivery tries consumed so far, including the one this claim represents; once it reaches `max_attempts` the worker promotes the occurrence to the dead-letter state instead of rescheduling. `leased_until` is the instant the claim holds the row until: another worker may re-claim the occurrence only after the lease expires, which is how a crashed worker's in-flight occurrences become eligible again without being lost. `claim_token()` returns the `ClaimToken` that settles or releases this claim.
 
 ### Worker construction
 

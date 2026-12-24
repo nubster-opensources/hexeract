@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use hexeract_outbox_sql::Dialect;
+use hexeract_scheduler::ClaimToken;
 use hexeract_scheduler::DEAD_LETTER_EXHAUSTED_MESSAGE;
 use hexeract_scheduler::LeasedOccurrence;
 use hexeract_scheduler::ScheduleAdmin;
@@ -231,7 +232,7 @@ impl ScheduleStore for MySqlScheduleStore {
             .bind(timestamp::to_primitive_utc(message.scheduled_for))
             .bind(target_kind)
             .bind(routing_key)
-            .bind(mapping::max_attempts_to_i32(max_attempts))
+            .bind(mapping::attempts_to_i32(max_attempts))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -286,17 +287,19 @@ impl ScheduleStore for MySqlScheduleStore {
         for row in &rows {
             claimed.push(decode_leased(row)?);
         }
+        mapping::sort_oldest_first(&mut claimed);
         Ok(claimed)
     }
 
     async fn mark_delivered(
         &self,
         schedule_id: Uuid,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.mark_delivered_sql.clone()))
             .bind(schedule_id)
-            .bind(timestamp::to_primitive_utc(lease))
+            .bind(timestamp::to_primitive_utc(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -307,12 +310,13 @@ impl ScheduleStore for MySqlScheduleStore {
         &self,
         schedule_id: Uuid,
         next: SystemTime,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.reschedule_sql.clone()))
             .bind(timestamp::to_primitive_utc(next))
             .bind(schedule_id)
-            .bind(timestamp::to_primitive_utc(lease))
+            .bind(timestamp::to_primitive_utc(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -324,13 +328,14 @@ impl ScheduleStore for MySqlScheduleStore {
         schedule_id: Uuid,
         retry_in: Duration,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.mark_failed_sql.clone()))
             .bind(duration_to_micros(retry_in))
             .bind(error)
             .bind(schedule_id)
-            .bind(timestamp::to_primitive_utc(lease))
+            .bind(timestamp::to_primitive_utc(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -341,12 +346,13 @@ impl ScheduleStore for MySqlScheduleStore {
         &self,
         schedule_id: Uuid,
         error: &str,
-        lease: SystemTime,
+        claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let result = sqlx::query(AssertSqlSafe(self.mark_dead_lettered_sql.clone()))
             .bind(error)
             .bind(schedule_id)
-            .bind(timestamp::to_primitive_utc(lease))
+            .bind(timestamp::to_primitive_utc(claim.leased_until()))
+            .bind(mapping::attempts_to_i32(claim.attempts()))
             .execute(&self.pool)
             .await
             .map_err(database_error)?;
@@ -362,16 +368,17 @@ impl ScheduleStore for MySqlScheduleStore {
         Ok(result.rows_affected())
     }
 
-    async fn release(&self, claims: &[(Uuid, SystemTime)]) -> Result<u64, SchedulerError> {
+    async fn release(&self, claims: &[(Uuid, ClaimToken)]) -> Result<u64, SchedulerError> {
         if claims.is_empty() {
             return Ok(0);
         }
         let sql = statements::release_sql(DIALECT, &self.table_name, claims.len());
         let mut query = sqlx::query(AssertSqlSafe(sql));
-        for (schedule_id, lease) in claims {
+        for (schedule_id, claim) in claims {
             query = query
                 .bind(*schedule_id)
-                .bind(timestamp::to_primitive_utc(*lease));
+                .bind(timestamp::to_primitive_utc(claim.leased_until()))
+                .bind(mapping::attempts_to_i32(claim.attempts()));
         }
         let result = query.execute(&self.pool).await.map_err(database_error)?;
         Ok(result.rows_affected())

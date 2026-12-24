@@ -88,6 +88,7 @@ pub use builder::SchedulerBuilder;
 pub use bus_sink::BusSink;
 pub use control::SchedulerControl;
 pub use error::SchedulerError;
+pub use lease::ClaimToken;
 pub use lease::LeasedOccurrence;
 #[cfg(feature = "mediator")]
 pub use mediator_sink::{MediatorSink, MediatorSinkBuilder};
