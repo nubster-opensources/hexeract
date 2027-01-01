@@ -45,22 +45,27 @@ impl StoredSchedule {
     }
 }
 
-/// Look up a schedule and return a mutable borrow only when it is still
-/// `Pending` and still carries the lease deadline and attempt number of `claim`.
+/// Look up a schedule and return a mutable borrow only when it is not terminal
+/// and still carries the lease deadline and attempt number of `claim`.
+///
+/// A paused schedule qualifies: pausing excludes it from future claims, it does
+/// not revoke the claim of a dispatch already in flight.
 ///
 /// This is the in-memory mirror of the `WHERE ... AND leased_until = ? AND
 /// attempts = ?` fencing every SQL backend applies to the acknowledgement
 /// statements: a caller holding a stale token (its occurrence was reclaimed by another
 /// worker in the meantime) gets `None` rather than a mutable handle onto a
 /// row it no longer owns.
-fn fenced_pending_mut(
+fn fenced_unsettled_mut(
     schedules: &mut HashMap<Uuid, StoredSchedule>,
     schedule_id: Uuid,
     claim: ClaimToken,
 ) -> Option<&mut StoredSchedule> {
     let stored = schedules.get_mut(&schedule_id)?;
-    if stored.status == ScheduleStatus::Pending
-        && stored.leased_until == Some(claim.leased_until())
+    if matches!(
+        stored.status,
+        ScheduleStatus::Pending | ScheduleStatus::Paused
+    ) && stored.leased_until == Some(claim.leased_until())
         && stored.attempts == claim.attempts()
     {
         Some(stored)
@@ -161,7 +166,7 @@ impl ScheduleStore for InMemoryScheduleStore {
         claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
+        let Some(stored) = fenced_unsettled_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         stored.status = ScheduleStatus::Delivered;
@@ -176,7 +181,7 @@ impl ScheduleStore for InMemoryScheduleStore {
         claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
+        let Some(stored) = fenced_unsettled_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         stored.message.scheduled_for = next;
@@ -194,7 +199,7 @@ impl ScheduleStore for InMemoryScheduleStore {
         claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
+        let Some(stored) = fenced_unsettled_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         let retry_at = SystemTime::now()
@@ -212,7 +217,7 @@ impl ScheduleStore for InMemoryScheduleStore {
         claim: ClaimToken,
     ) -> Result<bool, SchedulerError> {
         let mut schedules = self.lock()?;
-        let Some(stored) = fenced_pending_mut(&mut schedules, schedule_id, claim) else {
+        let Some(stored) = fenced_unsettled_mut(&mut schedules, schedule_id, claim) else {
             return Ok(false);
         };
         stored.status = ScheduleStatus::DeadLettered;
@@ -244,7 +249,7 @@ impl ScheduleStore for InMemoryScheduleStore {
         let mut schedules = self.lock()?;
         let mut released = 0u64;
         for (schedule_id, claim) in claims {
-            if let Some(stored) = fenced_pending_mut(&mut schedules, *schedule_id, *claim) {
+            if let Some(stored) = fenced_unsettled_mut(&mut schedules, *schedule_id, *claim) {
                 stored.attempts = stored.attempts.saturating_sub(1);
                 stored.leased_until = None;
                 released += 1;

@@ -1,9 +1,9 @@
-//! Backend-agnostic scenarios exercised by every dialect integration test.
+//! Backend-agnostic scenarios exercised by every store integration test.
 //!
 //! Each scenario drives a freshly set up [`ScheduleStore`] through the
 //! [`hexeract_scheduler::ScheduleStore`] contract only, so the same behaviour
-//! is asserted identically against Postgres, MySQL and SQLite. The dialect
-//! test files own the container or file setup and call these functions.
+//! is asserted identically against Postgres, MySQL, SQLite and the in-memory
+//! store. The backend test files own the setup and call these functions.
 
 #![allow(dead_code)]
 
@@ -496,6 +496,138 @@ pub(crate) async fn resume_realigns_paused_and_rejects_unknown<S: ScheduleStore>
     // Unknown id returns ScheduleNotFound.
     let error = store.resume(Uuid::now_v7(), None).await.unwrap_err();
     assert!(matches!(error, SchedulerError::ScheduleNotFound { .. }));
+}
+
+/// Insert one due schedule with the given attempt budget, claim it under a
+/// 30-second lease and return its id and claim token.
+async fn insert_and_claim<S: ScheduleStore>(store: &S, max_attempts: u32) -> (Uuid, ClaimToken) {
+    let message = cron_message(past(60));
+    store.insert(&message, max_attempts).await.expect("insert");
+    let claimed = store
+        .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+        .await
+        .expect("claim");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].message.schedule_id, message.schedule_id);
+    (message.schedule_id, claimed[0].claim_token())
+}
+
+/// #676: pausing a schedule while it is dispatched does not revoke the claim.
+/// Every settlement still applies, and the ones that leave the schedule
+/// non-terminal leave it paused.
+pub(crate) async fn pause_during_dispatch_keeps_the_claim_valid<S: ScheduleStore>(store: &S) {
+    let (id, claim) = insert_and_claim(store, MAX_ATTEMPTS).await;
+    store.set_paused(id, true).await.expect("pause");
+    assert!(store.mark_delivered(id, claim).await.expect("deliver"));
+    let snapshot = store.inspect(id).await.unwrap().unwrap();
+    assert_eq!(snapshot.status, ScheduleStatus::Delivered);
+
+    let (id, claim) = insert_and_claim(store, MAX_ATTEMPTS).await;
+    store.set_paused(id, true).await.expect("pause");
+    assert!(
+        store
+            .mark_dead_lettered(id, "boom", claim)
+            .await
+            .expect("dead letter")
+    );
+    let snapshot = store.inspect(id).await.unwrap().unwrap();
+    assert_eq!(snapshot.status, ScheduleStatus::DeadLettered);
+
+    let (id, claim) = insert_and_claim(store, MAX_ATTEMPTS).await;
+    store.set_paused(id, true).await.expect("pause");
+    assert!(
+        store
+            .reschedule(id, past(30), claim)
+            .await
+            .expect("reschedule")
+    );
+    let snapshot = store.inspect(id).await.unwrap().unwrap();
+    assert_eq!(snapshot.status, ScheduleStatus::Paused);
+    assert_eq!(snapshot.attempts, 0);
+
+    let (id, claim) = insert_and_claim(store, MAX_ATTEMPTS).await;
+    store.set_paused(id, true).await.expect("pause");
+    assert!(
+        store
+            .mark_failed(id, Duration::ZERO, "boom", claim)
+            .await
+            .expect("fail")
+    );
+    let snapshot = store.inspect(id).await.unwrap().unwrap();
+    assert_eq!(snapshot.status, ScheduleStatus::Paused);
+    assert_eq!(snapshot.last_error.as_deref(), Some("boom"));
+
+    let (id, claim) = insert_and_claim(store, MAX_ATTEMPTS).await;
+    store.set_paused(id, true).await.expect("pause");
+    assert_eq!(store.release(&[(id, claim)]).await.expect("release"), 1);
+    let snapshot = store.inspect(id).await.unwrap().unwrap();
+    assert_eq!(snapshot.status, ScheduleStatus::Paused);
+    assert_eq!(snapshot.attempts, 0);
+
+    assert!(
+        store
+            .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim while paused")
+            .is_empty(),
+        "a settled schedule must stay excluded while it is paused"
+    );
+}
+
+/// #676: a pause then a resume while a schedule is dispatched keeps its lease,
+/// so it is neither dispatched twice nor, on its last attempt, swept as
+/// abandoned by a crashed worker.
+pub(crate) async fn resume_during_dispatch_keeps_the_lease<S: ScheduleStore>(store: &S) {
+    for max_attempts in [MAX_ATTEMPTS, 1] {
+        let (id, claim) = insert_and_claim(store, max_attempts).await;
+        store.set_paused(id, true).await.expect("pause");
+        store.resume(id, None).await.expect("resume");
+
+        assert!(
+            store
+                .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+                .await
+                .expect("claim after resume")
+                .is_empty(),
+            "the dispatch in flight must keep its lease"
+        );
+        assert_eq!(store.dead_letter_exhausted().await.expect("sweep"), 0);
+        assert!(
+            store.mark_delivered(id, claim).await.expect("deliver"),
+            "the dispatch in flight must keep its claim"
+        );
+    }
+}
+
+/// #676: a pause then a resume does not cut the backoff of a failed occurrence
+/// short, and the occurrence is retried once the backoff has elapsed.
+pub(crate) async fn resume_keeps_the_retry_backoff<S: ScheduleStore>(store: &S) {
+    let (id, claim) = insert_and_claim(store, MAX_ATTEMPTS).await;
+    assert!(
+        store
+            .mark_failed(id, Duration::from_secs(2), "boom", claim)
+            .await
+            .expect("fail")
+    );
+    store.set_paused(id, true).await.expect("pause");
+    store.resume(id, None).await.expect("resume");
+
+    assert!(
+        store
+            .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+            .await
+            .expect("claim during the backoff")
+            .is_empty(),
+        "the retry backoff must survive a pause and resume"
+    );
+
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let retried = store
+        .claim_due(SystemTime::now(), 10, Duration::from_secs(30))
+        .await
+        .expect("claim after the backoff");
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].attempts, 2);
 }
 
 /// Listing pending schedules orders by earliest occurrence first and honours

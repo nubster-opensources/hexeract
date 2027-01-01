@@ -76,6 +76,9 @@ pub const DEAD_LETTER_EXHAUSTED_MESSAGE: &str =
 /// acknowledgement was applied; `Ok(false)` is not an error, it is the signal
 /// that another worker now owns this occurrence, and the caller should move on
 /// without retrying locally.
+///
+/// Pausing a schedule does not revoke a claim: a dispatch already in flight is
+/// acknowledged as usual, and a schedule that stays non-terminal stays paused.
 #[trait_variant::make(Send)]
 pub trait ScheduleStore: Send + Sync + 'static {
     /// Persist a new schedule with the given attempt budget.
@@ -113,8 +116,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
 
     /// Mark a one-shot schedule as delivered and release its lease.
     ///
-    /// Applies only when the schedule is still `Pending` and still carries
-    /// `claim`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is not terminal, paused or not, and still
+    /// carries `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -130,8 +133,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// Advance a recurring schedule to its `next` occurrence, resetting the
     /// attempt counter and releasing the lease.
     ///
-    /// Applies only when the schedule is still `Pending` and still carries
-    /// `claim`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is not terminal, paused or not, and still
+    /// carries `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -159,8 +162,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// The occurrence is reclaimed once the new `leased_until` has passed, as
     /// long as it still has attempt budget.
     ///
-    /// Applies only when the schedule is still `Pending` and still carries
-    /// `claim`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is not terminal, paused or not, and still
+    /// carries `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -178,8 +181,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// Move a schedule to the dead-letter state, recording the last error
     /// and releasing the lease.
     ///
-    /// Applies only when the schedule is still `Pending` and still carries
-    /// `claim`; see the trait-level fencing documentation.
+    /// Applies only when the schedule is not terminal, paused or not, and still
+    /// carries `claim`; see the trait-level fencing documentation.
     /// Idempotent: a no-op (returning `Ok(false)`) when no schedule matches
     /// `schedule_id`.
     ///
@@ -222,10 +225,11 @@ pub trait ScheduleStore: Send + Sync + 'static {
     /// at once and its attempt counter goes back to the value it had before the
     /// claim, so a shutdown does not consume its attempt budget.
     ///
-    /// Applies to a schedule only when it is still `Pending` and still carries
-    /// the token; see the trait-level fencing documentation. Returns the number
-    /// of occurrences released; a lower count than `claims` means that the
-    /// others were reclaimed or settled in the meantime, which is not an error.
+    /// Applies to a schedule only when it is not terminal, paused or not, and
+    /// still carries the token; see the trait-level fencing documentation.
+    /// Returns the number of occurrences released; a lower count than `claims`
+    /// means that the others were reclaimed or settled in the meantime, which is
+    /// not an error.
     /// The caller must not settle an occurrence it has released.
     ///
     /// The default implementation releases nothing: the occurrences wait for
@@ -260,7 +264,8 @@ pub trait ScheduleStore: Send + Sync + 'static {
     ///
     /// Pausing excludes the schedule from claims. Resuming does not backfill
     /// occurrences missed while paused: the next due occurrence is claimed
-    /// as usual.
+    /// as usual. Neither touches the lease, so a dispatch in flight can still
+    /// be acknowledged and a retry backoff keeps running.
     ///
     /// # Errors
     ///
@@ -280,7 +285,9 @@ pub trait ScheduleStore: Send + Sync + 'static {
     ///
     /// `Some(next)` unpauses AND sets `scheduled_for = next`, resetting the
     /// attempt counter, clearing the last recorded error and releasing any
-    /// lease, atomically. `None` only unpauses, leaving the occurrence intact.
+    /// lease, atomically. `None` only unpauses, leaving the occurrence intact,
+    /// along with its attempt counter and its lease: a dispatch in flight keeps
+    /// its claim and a failed occurrence keeps its retry backoff.
     ///
     /// Idempotent: a no-op returning `Ok(())` when the schedule is not Paused.
     ///
