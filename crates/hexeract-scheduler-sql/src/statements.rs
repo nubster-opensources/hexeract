@@ -383,6 +383,10 @@ pub(crate) fn resume_with_next_sql(dialect: Dialect, table: &str) -> String {
 
 /// Unpause a schedule without touching the stored occurrence.
 ///
+/// `leased_until` is left alone: it holds either the lease of a dispatch still
+/// in flight, which clearing would let another worker duplicate, or the retry
+/// backoff of a failed one.
+///
 /// Only acts when the schedule is currently paused and non-terminal.
 /// The store treats a zero-row result as "not found" (disambiguated via
 /// the `exists_sql` probe) or "not paused / already terminal" (silent
@@ -393,7 +397,7 @@ pub(crate) fn resume_only_sql(dialect: Dialect, table: &str) -> String {
     let id = dialect.placeholder(1);
     format!(
         "UPDATE {qtable} \
-         SET paused = {not_paused}, leased_until = NULL \
+         SET paused = {not_paused} \
          WHERE schedule_id = {id} \
            AND paused = {not_paused_inv} \
            AND delivered_at IS NULL AND cancelled_at IS NULL AND dead_lettered_at IS NULL",
@@ -709,10 +713,6 @@ mod tests {
                         && sql.contains("dead_lettered_at IS NULL"),
                     "{dialect:?} resume must not revive a terminal schedule: {sql}"
                 );
-                assert!(
-                    sql.contains("leased_until = NULL"),
-                    "{dialect:?} resume must release any lease: {sql}"
-                );
             }
         }
     }
@@ -723,6 +723,10 @@ mod tests {
         assert!(sql.contains("scheduled_for = $1"), "must realign: {sql}");
         assert!(sql.contains("attempts = 0"), "must reset attempts: {sql}");
         assert!(sql.contains("last_error = NULL"), "must clear error: {sql}");
+        assert!(
+            sql.contains("leased_until = NULL"),
+            "must release any lease: {sql}"
+        );
         assert!(sql.contains("WHERE schedule_id = $2"), "must filter: {sql}");
     }
 
@@ -736,6 +740,10 @@ mod tests {
         assert!(
             !sql.contains("attempts"),
             "must not touch the attempt counter: {sql}"
+        );
+        assert!(
+            !sql.contains("leased_until"),
+            "must not touch the lease or the retry backoff: {sql}"
         );
         assert!(sql.contains("WHERE schedule_id = $1"), "must filter: {sql}");
     }

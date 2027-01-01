@@ -58,6 +58,8 @@ A misfire and a pause both mean a schedule's occurrence was not delivered on tim
 - **Misfire** (the worker fell behind a running schedule): the next delivery collapses all missed ticks into a single catch-up occurrence, as described above. The schedule keeps running afterward.
 - **Pause** (`SchedulerControl::pause`, an explicit operator or application action): the schedule is excluded from claims entirely. No catch-up is scheduled while paused, and none is produced on `resume`. `SchedulerControl::resume` unpauses a one-shot delay, or a cron schedule whose stored occurrence is still in the future, with that occurrence intact. For a cron schedule whose stored occurrence fell in the past while paused, `resume` computes the next strictly future occurrence and realigns to it instead of firing once per missed tick; if the expression has no future occurrence left, the schedule stays paused.
 
+A pause does not interrupt a dispatch already in flight: the worker finishes it and settles it as usual. Pausing and resuming a schedule whose occurrence is kept intact preserves its lease and its retry backoff, so a resume neither dispatches the occurrence twice nor retries it early.
+
 In short: a misfire always catches up once; a pause never catches up, on either the ticks it skipped or the moment it resumes.
 
 ## Where to read next
